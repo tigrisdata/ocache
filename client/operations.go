@@ -10,6 +10,8 @@ import (
 
 	"github.com/tigrisdata/ocache/common/bufferpool"
 	pb "github.com/tigrisdata/ocache/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Router is an interface for routing keys to connections
@@ -41,9 +43,18 @@ func (o *Operations) Put(ctx context.Context, key string, data []byte, ttlSecond
 	}
 
 	req := &pb.PutRequest{Key: key, Data: data, TtlSeconds: ttlSeconds}
-	_, err = client.PutObject(ctx, req)
+	resp, err := client.PutObject(ctx, req)
 	conn.recordError(err)
-	return err
+	if err != nil || resp.Success {
+		return err
+	}
+
+	code := codes.Code(resp.Code)
+	if code == codes.OK {
+		// Some failures (e.g. a missing key) omit the status code.
+		code = codes.Unknown
+	}
+	return status.Error(code, resp.Error)
 }
 
 // PutStream streams data to the cache
