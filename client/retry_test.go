@@ -61,8 +61,13 @@ func TestPut_ClusterResponse(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err = client.Put(ctx, "key", []byte("value"), 0)
-			assert.Equal(t, want.Code(), status.Code(err))
-			assert.Equal(t, want.Message(), status.Convert(err).Message())
+			if want == nil {
+				assert.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Equal(t, want.Code(), status.Code(err))
+				assert.Equal(t, want.Message(), status.Convert(err).Message())
+			}
 			assert.Equal(t, int32(1), old.cacheService.putCallCount.Load())
 			assert.Equal(t, tc.retries, old.cacheService.getTopologyCallCount.Load()-before)
 			assert.Equal(t, tc.retries, next.cacheService.putCallCount.Load())
