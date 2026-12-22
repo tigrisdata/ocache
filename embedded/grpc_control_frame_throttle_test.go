@@ -280,10 +280,10 @@ func TestStartGRPCServer_ThrottlesControlFramesOnStalledConnection(t *testing.T)
 		})
 		cacheClient := pb.NewCacheServiceClient(rpcConn)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+		beforeCtx, beforeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer beforeCancel()
 
-		putResp, err := cacheClient.PutObject(ctx, &pb.PutRequest{
+		putResp, err := cacheClient.PutObject(beforeCtx, &pb.PutRequest{
 			Key:  "control-frame-throttle-before",
 			Data: []byte("healthy-before"),
 		})
@@ -331,14 +331,17 @@ func TestStartGRPCServer_ThrottlesControlFramesOnStalledConnection(t *testing.T)
 
 		// Normal cache RPCs on a separate connection must continue to succeed
 		// while the stalled peer remains connected.
-		putAfter, err := cacheClient.PutObject(ctx, &pb.PutRequest{
+		afterCtx, afterCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer afterCancel()
+
+		putAfter, err := cacheClient.PutObject(afterCtx, &pb.PutRequest{
 			Key:  "control-frame-throttle-after",
 			Data: []byte("healthy-after"),
 		})
 		require.NoError(t, err)
 		require.True(t, putAfter.GetSuccess())
 
-		getAfter, err := cacheClient.GetObjectWithVersion(ctx, &pb.GetRequest{
+		getAfter, err := cacheClient.GetObjectWithVersion(afterCtx, &pb.GetRequest{
 			Key: "control-frame-throttle-after",
 		})
 		require.NoError(t, err)
