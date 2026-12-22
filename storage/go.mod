@@ -1,6 +1,6 @@
 module github.com/tigrisdata/ocache/storage
 
-go 1.24.2
+go 1.25.0
 
 require (
 	github.com/google/uuid v1.6.0
@@ -10,9 +10,9 @@ require (
 	github.com/rs/zerolog v1.34.0
 	github.com/stretchr/testify v1.11.1
 	github.com/tigrisdata/ocache/common v1.1.0
-	golang.org/x/sys v0.35.0
+	golang.org/x/sys v0.47.0
 	golang.org/x/time v0.1.0
-	google.golang.org/protobuf v1.36.8
+	google.golang.org/protobuf v1.36.11
 )
 
 require (

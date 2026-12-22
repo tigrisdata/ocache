@@ -15,7 +15,7 @@ High-performance cache service with dual-storage architecture, supporting both g
 
 ## Quick Start
 
-**Prerequisites:** Go 1.24+, `protoc`, and RocksDB (with a C++ toolchain, since
+**Prerequisites:** Go 1.25+, `protoc`, and RocksDB (with a C++ toolchain, since
 OCache links RocksDB via cgo). `make install-deps` installs `protoc` and the Go
 plugins; `make install-rocksdb` installs RocksDB. See the
 [Installation Guide](docs/installation.md) for platform details and static-build
