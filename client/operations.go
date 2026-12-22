@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/tigrisdata/ocache/common/bufferpool"
 	pb "github.com/tigrisdata/ocache/proto"
@@ -32,19 +33,27 @@ func NewOperations(router Router) *Operations {
 
 // Put stores a value in the cache
 func (o *Operations) Put(ctx context.Context, key string, data []byte, ttlSeconds int64) error {
+	return putResult(o.putObject(ctx, key, data, ttlSeconds))
+}
+
+func (o *Operations) putObject(ctx context.Context, key string, data []byte, ttlSeconds int64) (*pb.PutResponse, error) {
 	conn, err := o.router.Route(key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	client := conn.getClient()
 	if client == nil {
-		return fmt.Errorf("no healthy connections available")
+		return nil, fmt.Errorf("no healthy connections available")
 	}
 
 	req := &pb.PutRequest{Key: key, Data: data, TtlSeconds: ttlSeconds}
 	resp, err := client.PutObject(ctx, req)
 	conn.recordError(err)
+	return resp, err
+}
+
+func putResult(resp *pb.PutResponse, err error) error {
 	if err != nil || resp.Success {
 		return err
 	}
@@ -54,7 +63,14 @@ func (o *Operations) Put(ctx context.Context, key string, data []byte, ttlSecond
 		// Some failures (e.g. a missing key) omit the status code.
 		code = codes.Unknown
 	}
-	return status.Error(code, resp.Error)
+	// PutObject can send the entire formatted gRPC error rather than just its description.
+	message := resp.Error
+	if text, ok := strings.CutPrefix(message, "rpc error: code = "); ok {
+		if _, desc, ok := strings.Cut(text, " desc = "); ok {
+			message = desc
+		}
+	}
+	return status.Error(code, message)
 }
 
 // PutStream streams data to the cache

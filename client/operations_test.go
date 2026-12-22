@@ -107,21 +107,27 @@ func TestPut_ServerFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for _, tc := range []struct {
-		key      string
-		response *pb.PutResponse
-		want     codes.Code
+		key     string
+		code    codes.Code
+		message string
 	}{
-		{"full", &pb.PutResponse{Code: int32(codes.ResourceExhausted), Error: "disk full"}, codes.ResourceExhausted},
-		{"io", &pb.PutResponse{Code: int32(codes.Internal), Error: "write failed"}, codes.Internal},
-		{"", &pb.PutResponse{Error: status.Error(codes.InvalidArgument, "missing key").Error()}, codes.Unknown},
+		{"full", codes.ResourceExhausted, "storage capacity exceeded"},
+		{"io", codes.Internal, "storage I/O error"},
+		{"", codes.InvalidArgument, "missing key"},
 	} {
+		response := &pb.PutResponse{Code: int32(tc.code), Error: status.Error(tc.code, tc.message).Error()}
+		want := tc.code
+		if tc.key == "" {
+			response.Code = 0 // PutObject omits the code for a missing key.
+			want = codes.Unknown
+		}
 		server.cacheService.dataMu.Lock()
-		server.cacheService.putResponse = tc.response
+		server.cacheService.putResponse = response
 		server.cacheService.dataMu.Unlock()
 
 		err := client.Put(ctx, tc.key, []byte("value"), 0)
-		if status.Code(err) != tc.want || status.Convert(err).Message() != tc.response.Error {
-			t.Errorf("Put(%q) = %v, want %v with message %q", tc.key, err, tc.want, tc.response.Error)
+		if status.Code(err) != want || status.Convert(err).Message() != tc.message {
+			t.Errorf("Put(%q) = %v, want %v with message %q", tc.key, err, want, tc.message)
 		}
 	}
 }

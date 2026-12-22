@@ -13,11 +13,62 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	pb "github.com/tigrisdata/ocache/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
+
+func TestPut_ClusterResponse(t *testing.T) {
+	moved := status.New(codes.FailedPrecondition, "wrong owner")
+	for _, tc := range []struct {
+		name    string
+		first   *status.Status
+		retries int32
+		second  *status.Status
+	}{
+		{"new owner accepts", moved, 1, nil},
+		{"new owner rejects", moved, 1, status.New(codes.FailedPrecondition, "still moving")},
+		{"temporary storage failure", status.New(codes.Unavailable, "service temporarily unavailable"), 0, nil},
+		{"resource missing", status.New(codes.NotFound, "resource not found"), 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			servers, _, err := setupMultiNodeTestServers(2)
+			require.NoError(t, err)
+			old, next := servers[0], servers[1]
+			defer old.Stop()
+			defer next.Stop()
+			old.cacheService.SetClusterTopology(setupSimpleTopology([]string{old.address}))
+			client, err := NewClusterClient(&ClientConfig{Addrs: []string{old.address}, RefreshInterval: time.Hour})
+			require.NoError(t, err)
+			defer client.Close()
+
+			topology := setupSimpleTopology([]string{next.address})
+			topology.Epoch++
+			old.cacheService.SetClusterTopology(topology)
+			next.cacheService.SetClusterTopology(topology)
+			old.cacheService.putResponse = &pb.PutResponse{Code: int32(tc.first.Code()), Error: tc.first.Err().Error()}
+			want := tc.first
+			if tc.retries == 1 {
+				want = tc.second
+				if want != nil {
+					next.cacheService.putResponse = &pb.PutResponse{Code: int32(want.Code()), Error: want.Err().Error()}
+				}
+			}
+
+			before := old.cacheService.getTopologyCallCount.Load()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = client.Put(ctx, "key", []byte("value"), 0)
+			assert.Equal(t, want.Code(), status.Code(err))
+			assert.Equal(t, want.Message(), status.Convert(err).Message())
+			assert.Equal(t, int32(1), old.cacheService.putCallCount.Load())
+			assert.Equal(t, tc.retries, old.cacheService.getTopologyCallCount.Load()-before)
+			assert.Equal(t, tc.retries, next.cacheService.putCallCount.Load())
+		})
+	}
+}
 
 // TestRetry_AllOperations tests retry logic for all operations in a table-driven manner
 func TestRetry_AllOperations(t *testing.T) {
