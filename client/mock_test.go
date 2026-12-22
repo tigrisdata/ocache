@@ -42,6 +42,7 @@ type mockCacheServiceServer struct {
 	metadata map[string]map[string]string
 
 	// Control behavior
+	putResponse    *pb.PutResponse
 	putError       error
 	getError       error
 	deleteError    error
@@ -115,6 +116,10 @@ func (m *mockCacheServiceServer) PutObject(ctx context.Context, req *pb.PutReque
 
 	m.dataMu.Lock()
 	defer m.dataMu.Unlock()
+
+	if m.putResponse != nil {
+		return m.putResponse, nil
+	}
 
 	m.data[req.Key] = req.Data
 	if req.TtlSeconds > 0 {
