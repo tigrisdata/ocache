@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 
 	clusterpb "github.com/tigrisdata/ocache/coordinator/proto"
 	pb "github.com/tigrisdata/ocache/proto"
@@ -218,14 +219,15 @@ func (c *ClusterClient) forceRefreshTopology(ctx context.Context) bool {
 
 // Put stores a value with retry logic for routing errors
 func (c *ClusterClient) Put(ctx context.Context, key string, data []byte, ttlSeconds int64) error {
-	err := c.Operations.Put(ctx, key, data, ttlSeconds)
+	resp, err := c.putObject(ctx, key, data, ttlSeconds)
 
-	// If we get a routing error, refresh topology and retry once
-	if isRoutingError(err) && c.forceRefreshTopology(ctx) {
+	// In a PutResponse, Unavailable and NotFound can be storage failures.
+	// Only retry FailedPrecondition in-band; keep the usual RPC retry policy.
+	retry := isRoutingError(err) || (err == nil && !resp.Success && codes.Code(resp.Code) == codes.FailedPrecondition)
+	if retry && c.forceRefreshTopology(ctx) {
 		return c.Operations.Put(ctx, key, data, ttlSeconds)
 	}
-
-	return err
+	return putResult(resp, err)
 }
 
 // Get retrieves a value with retry logic

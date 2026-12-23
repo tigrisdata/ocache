@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tigrisdata/ocache/client/testutil"
+	pb "github.com/tigrisdata/ocache/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -92,6 +93,43 @@ func TestPut_BasicOperations(t *testing.T) {
 
 		assert.Equal(t, value, server.cacheService.data[key])
 	})
+}
+
+func TestPut_ServerFailure(t *testing.T) {
+	server, err := newTestServerWithAddr()
+	require.NoError(t, err)
+	defer server.Stop()
+
+	client, err := NewSimpleClient(&ClientConfig{Addrs: []string{server.address}})
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		key     string
+		code    codes.Code
+		message string
+	}{
+		{"full", codes.ResourceExhausted, "storage capacity exceeded"},
+		{"io", codes.Internal, "storage I/O error"},
+		{"", codes.InvalidArgument, "missing key"},
+	} {
+		response := &pb.PutResponse{Code: int32(tc.code), Error: status.Error(tc.code, tc.message).Error()}
+		want := tc.code
+		if tc.key == "" {
+			response.Code = 0 // PutObject omits the code for a missing key.
+			want = codes.Unknown
+		}
+		server.cacheService.dataMu.Lock()
+		server.cacheService.putResponse = response
+		server.cacheService.dataMu.Unlock()
+
+		err := client.Put(ctx, tc.key, []byte("value"), 0)
+		if status.Code(err) != want || status.Convert(err).Message() != tc.message {
+			t.Errorf("Put(%q) = %v, want %v with message %q", tc.key, err, want, tc.message)
+		}
+	}
 }
 
 // TestGet_BasicOperations tests basic Get functionality
