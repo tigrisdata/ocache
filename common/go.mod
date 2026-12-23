@@ -1,6 +1,6 @@
 module github.com/tigrisdata/ocache/common
 
-go 1.24.2
+go 1.25.0
 
 require (
 	github.com/cespare/xxhash v1.1.0
@@ -23,6 +23,6 @@ require (
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/spaolacci/murmur3 v1.1.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.2 // indirect
-	golang.org/x/sys v0.35.0 // indirect
-	google.golang.org/protobuf v1.36.8 // indirect
+	golang.org/x/sys v0.47.0 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
 )
