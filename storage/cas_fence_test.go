@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	storageErrors "github.com/tigrisdata/ocache/storage/errors"
 	"github.com/tigrisdata/ocache/storage/keys"
+	"github.com/tigrisdata/ocache/storage/merge"
 	pb "github.com/tigrisdata/ocache/storage/proto"
 	"google.golang.org/protobuf/proto"
 )
@@ -263,6 +264,40 @@ func TestCAS_Fence_DeleteIfAbsentOverExpiredRowFencesAndReclaims(t *testing.T) {
 	assert.Equal(t, fence, mismatchWith(t, err), "a populate that observed the expired row before the delete loses")
 	_, err = s.PutIfVersion("e", bytes.NewReader([]byte("fresh")), 0, fence)
 	require.NoError(t, err)
+}
+
+func TestCAS_Fence_DeleteIfAbsentAfterExpiredRowPurge(t *testing.T) {
+	s, cleanup := createCASTestStorage(t)
+	defer cleanup()
+
+	const key = "expired-purge"
+	path := filepath.Join(s.diskPath, "files", "missing")
+	row, err := proto.Marshal(&pb.ValueMessage{
+		ValueType: pb.ValueType_RAW_FILE, RawFilePath: path, ValueLength: 4096,
+		Expiry: 2, Version: 777,
+	})
+	require.NoError(t, err)
+	wo := grocksdb.NewDefaultWriteOptions()
+	defer wo.Destroy()
+	require.NoError(t, s.meta.Handle().Put(wo, keys.MakeMetadataKey(key), row))
+
+	tok := absentToken(t, s, key)
+	s.beforeMetaCommit = func() error {
+		// The delete has translated expected 0 to 777, but now only an
+		// unstamped tombstone remains.
+		s.purgeDanglingRawFile(key, path)
+		got, found, err := s.readRowForCAS(keys.MakeMetadataKey(key))
+		require.NoError(t, err)
+		require.True(t, found)
+		require.True(t, merge.IsTombstone(got))
+		require.Zero(t, got.Version)
+		return nil
+	}
+	require.NoError(t, s.DeleteIfVersion(key, 0))
+	s.beforeMetaCommit = nil
+	fence := absentToken(t, s, key)
+	_, err = s.PutIfVersion(key, bytes.NewBufferString("stale"), 0, tok)
+	assert.Equal(t, fence, mismatchWith(t, err))
 }
 
 // TestCAS_Fence_RetainedBySweepThenAgedOut: the TTL sweep keeps a fence for

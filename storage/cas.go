@@ -697,7 +697,7 @@ func (s *Storage) DeleteIfVersion(key string, expected uint64) (retErr error) {
 	// operator sees a row with its real stored version, so match that version
 	// to tombstone it — and since the result is ref-less, this delete then owns
 	// the reclaim of the expired row's bytes. An unstamped tombstone needs no
-	// translation: expected is already 0 here, and the fence rule admits it.
+	// translation: expected is already 0 here, matching its effective version.
 	if state == casAbsent && hasPrev && prev.Expiry != merge.TombstoneExpiry {
 		operand.CasExpectedVersion = merge.EffectiveRowVersion(prev)
 	}
@@ -730,6 +730,22 @@ func (s *Storage) DeleteIfVersion(key string, expected uint64) (retErr error) {
 	// a win it is this read-back that gates the immediate reclaim of the replaced
 	// value's (potentially 256 MB) backing bytes.
 	got, gotFound, err := s.readRowForCASRetry(metaKey)
+	if err == nil && operand.CasExpectedVersion != expected && merge.IsTombstone(got) && got.Version == 0 {
+		// A purge can replace the expired row with plain absence. Retry
+		// once with the caller's original 0 and the same stamp: a live
+		// replacement or a newer fence must still win. This retry cannot
+		// own the expired row's bytes, even if it installs the fence.
+		hasPrev = false
+		operand.CasExpectedVersion = expected
+		operandBytes, err = proto.Marshal(operand)
+		if err != nil {
+			return storageErrors.NewInternalError("DeleteIfVersion", err)
+		}
+		if err := s.meta.Handle().Merge(wo, metaKey, operandBytes); err != nil {
+			return mapRocksDBError("DeleteIfVersion", key, err)
+		}
+		got, gotFound, err = s.readRowForCASRetry(metaKey)
+	}
 	if err != nil {
 		// The merge committed but the outcome is unreadable. prev's BYTES are
 		// dead in EVERY outcome — we won (the row is a ref-less tombstone), we

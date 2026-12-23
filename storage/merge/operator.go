@@ -289,7 +289,7 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 					base = pb.ValueMessage{Expiry: tombstoneExpiry}
 				}
 				hadBase = true
-			case base.Expiry == tombstoneExpiry:
+			case base.Expiry == tombstoneExpiry && base.Version != 0:
 				// Deleting a dead key again normally bumps the fence, so a second
 				// invalidation orders after anything that observed the first. But
 				// stamp issuance can precede the merge by an arbitrary delay: an
@@ -299,6 +299,8 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 					base = pb.ValueMessage{Expiry: tombstoneExpiry, Version: op.Version}
 				}
 			default:
+				// An unstamped tombstone has effective version 0: only
+				// delete-if-absent can turn plain absence into a fence.
 				if EffectiveRowVersion(&base) == op.CasExpectedVersion {
 					base = pb.ValueMessage{Expiry: tombstoneExpiry, Version: op.Version}
 				}

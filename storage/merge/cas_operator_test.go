@@ -396,3 +396,24 @@ func TestMergeCAS_DeleteOnAbsentRowEmitsUnstampedSentinel(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint64(300), mustUnmarshal(t, out2).Version)
 }
+
+func TestMergeCAS_GuardedDeleteAfterStaleMigration(t *testing.T) {
+	op := NewMultiplexOperator()
+	migration := mustMarshal(t, segmentOperand("old.dat", "new.seg", 64, 1024))
+	guarded := casDeleteOperand(t, 100, 200)
+	refill := casPutOperand(t, 150, 300, "refill")
+
+	// Folding the stale migration first materializes plain absence, not a fence.
+	absent, ok := op.FullMerge(casMetaKey, nil, [][]byte{migration})
+	require.True(t, ok)
+	out, ok := op.FullMerge(casMetaKey, absent, [][]byte{guarded})
+	require.True(t, ok)
+	assert.Equal(t, absent, out, "a guarded delete must not stamp the sentinel")
+
+	all, ok := op.FullMerge(casMetaKey, nil, [][]byte{migration, guarded, refill})
+	require.True(t, ok)
+	folded, ok := op.FullMerge(casMetaKey, absent, [][]byte{guarded, refill})
+	require.True(t, ok)
+	assert.Equal(t, all, folded)
+	assert.Equal(t, []byte("refill"), mustUnmarshal(t, folded).Data)
+}
