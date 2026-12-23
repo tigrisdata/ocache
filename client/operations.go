@@ -103,7 +103,7 @@ func (o *Operations) PutStream(ctx context.Context, key string, r io.Reader, ttl
 		}
 
 		n, err := r.Read(buf)
-		if n > 0 {
+		if n > 0 || (first && err == io.EOF) {
 			req := &pb.PutRequest{Data: buf[:n]}
 			if first {
 				req.Key = key
