@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/tigrisdata/ocache/storage/merge"
 	pb "github.com/tigrisdata/ocache/storage/proto"
 )
 
@@ -325,6 +326,48 @@ func TestValueMessageSegmentRef_MatchesFullDecode(t *testing.T) {
 	// Malformed input is rejected rather than silently contributing 0.
 	_, _, ok := valueMessageSegmentRef([]byte{0x80})
 	require.False(t, ok)
+}
+
+func TestValueMessageTombstoneVersion_MatchesIsTombstone(t *testing.T) {
+	msgs := map[string]*pb.ValueMessage{
+		"unstamped_tombstone": {Expiry: merge.TombstoneExpiry},
+		"stamped_tombstone":   {Expiry: merge.TombstoneExpiry, Version: 1_700_000_000_000_000_000},
+		"forged_inline":       {ValueType: pb.ValueType_INLINE, Data: []byte("abc"), ValueLength: 3, Expiry: merge.TombstoneExpiry, Version: 42},
+		"forged_data_only":    {ValueType: pb.ValueType_INLINE, Data: []byte("abc"), Expiry: merge.TombstoneExpiry, Version: 42},
+		"forged_len_only":     {ValueType: pb.ValueType_INLINE, ValueLength: 10, Expiry: merge.TombstoneExpiry, Version: 42},
+		"forged_raw_file":     {ValueType: pb.ValueType_RAW_FILE, RawFilePath: "/disk/files/a", ValueLength: 1024, Expiry: merge.TombstoneExpiry, Version: 99},
+		"forged_raw_type":     {ValueType: pb.ValueType_RAW_FILE, Expiry: merge.TombstoneExpiry, Version: 99},
+		"forged_segment":      {ValueType: pb.ValueType_SEGMENT, SegmentPath: "/disk/segments/s", ValueLength: 512, Expiry: merge.TombstoneExpiry, Version: 77},
+		"live_row":            {ValueType: pb.ValueType_INLINE, Data: []byte("live"), ValueLength: 4, Expiry: 1_766_529_000, Version: 11},
+	}
+	for name, m := range msgs {
+		t.Run(name, func(t *testing.T) {
+			buf, err := proto.Marshal(m)
+			require.NoError(t, err)
+
+			ver, isTombstone, ok := valueMessageTombstoneVersion(buf)
+			require.True(t, ok)
+			require.Equal(t, m.Version, ver)
+			require.Equal(t, merge.IsTombstone(m), isTombstone)
+		})
+	}
+
+	// Malformed wire and invalid UTF-8 string fields return ok=false.
+	_, _, ok := valueMessageTombstoneVersion([]byte{0x80})
+	require.False(t, ok)
+	_, _, ok = valueMessageTombstoneVersion([]byte{byte(valueRawPathField<<3) | 2, 1, 0xff})
+	require.False(t, ok)
+
+	// Zero-allocation check on a genuine stamped tombstone.
+	tombstoneBuf, err := proto.Marshal(&pb.ValueMessage{Expiry: merge.TombstoneExpiry, Version: 12345})
+	require.NoError(t, err)
+	allocs := testing.AllocsPerRun(100, func() {
+		ver, isTombstone, ok := valueMessageTombstoneVersion(tombstoneBuf)
+		if !ok || !isTombstone || ver != 12345 {
+			t.Fatal("unexpected tombstone decode result")
+		}
+	})
+	require.Zero(t, allocs)
 }
 
 // Benchmarks the allocation/CPU delta the size-accounting paths gain by

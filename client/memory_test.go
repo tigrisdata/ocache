@@ -6,6 +6,7 @@ package cacheclient
 import (
 	"bytes"
 	"context"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -653,4 +654,31 @@ func TestMemoryCache_CAS_Fences(t *testing.T) {
 	require.NoError(t, cache.Delete(ctx, "k"))
 	_, tok2, _, _ := cache.GetWithVersion(ctx, "k")
 	assert.NotEqual(t, f3, tok2, "after plain ops the key has no fence, just a fresh token")
+}
+
+func TestMemoryCache_LargeTTL_DoesNotOverflow(t *testing.T) {
+	ctx := context.Background()
+	cache := NewMemoryCache()
+
+	craftedTTL := (int64(1) << 55) + 1 - time.Now().Unix()
+	for i, ttl := range []int64{craftedTTL, math.MaxInt64} {
+		plainKey := "plain"
+		casKey := "cas"
+		if i > 0 {
+			plainKey = "plain-max"
+			casKey = "cas-max"
+		}
+		require.NoError(t, cache.Put(ctx, plainKey, []byte("v1"), ttl))
+		got, err := cache.Get(ctx, plainKey)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("v1"), got)
+
+		v, err := cache.PutIfVersion(ctx, casKey, []byte("v2"), ttl, 0)
+		require.NoError(t, err)
+		got, ver, found, err := cache.GetWithVersion(ctx, casKey)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, v, ver)
+		assert.Equal(t, []byte("v2"), got)
+	}
 }

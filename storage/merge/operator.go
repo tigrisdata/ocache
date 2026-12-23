@@ -53,19 +53,28 @@ const VersionLegacy uint64 = 1
 // tombstoneExpiry is the sentinel expiry value (Unix epoch + 1s, always in the
 // past) that marks a row as a tombstone rather than a live value — emitted by
 // every merge tombstone path (purge-CAS, CAS_DELETE, and the no-base fallback).
-// It can never collide with a real TTL, which is time.Now().Add(...).Unix().
+// Live writes compute positive TTLs in Unix seconds clamped strictly above
+// tombstoneExpiry, and mergeMetadataCAS drops non-tombstone operands carrying
+// tombstoneExpiry or negative expiry so live rows can never collide with it.
 const tombstoneExpiry int64 = 1
 
 // TombstoneExpiry is the exported tombstone sentinel for the storage layer's
 // read paths and the cleaner, which must recognise tombstone rows.
 const TombstoneExpiry = tombstoneExpiry
 
-// IsTombstone reports whether a stored row is a ref-less tombstone: the
-// sentinel expiry with no backing location. Every tombstone producer (CAS
-// delete, the read path's purge, the no-base fallback) emits exactly this
-// shape, and its backing bytes were reclaimed by that producer.
+// IsTombstone reports whether a stored row is a ref-less, zero-payload
+// tombstone: the sentinel expiry with no backing location or inline bytes.
+// Every tombstone producer (CAS delete, the read path's purge, the no-base
+// fallback) emits exactly this shape, and its backing bytes were reclaimed by
+// that producer.
 func IsTombstone(vm *pb.ValueMessage) bool {
-	return vm != nil && vm.Expiry == tombstoneExpiry && vm.RawFilePath == "" && vm.SegmentPath == ""
+	return vm != nil &&
+		vm.Expiry == tombstoneExpiry &&
+		vm.ValueType == pb.ValueType_INLINE &&
+		vm.RawFilePath == "" &&
+		vm.SegmentPath == "" &&
+		vm.ValueLength == 0 &&
+		len(vm.Data) == 0
 }
 
 // EffectiveRowVersion maps a stored row to the version the API reports for
@@ -228,6 +237,13 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// convention as the path-preconditioned CAS below.
 		switch op.OpType {
 		case pb.MetaOp_META_OP_CAS_PUT:
+			// Expiry == tombstoneExpiry is reserved exclusively for ref-less
+			// tombstones, and negative expiries would bypass Expiry > 0 checks.
+			// Drop any malformed CAS_PUT operand carrying either so a write can
+			// never forge a tombstone fence carrying live payload or file refs.
+			if op.Expiry == tombstoneExpiry || op.Expiry < 0 {
+				continue
+			}
 			// Three bases, three rules (issue #267):
 			//   - no row: nothing to order against, any expected applies (an
 			//     absent read's fresh token, put-if-absent's 0, or a token
@@ -348,7 +364,7 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// entry between the writer's read and this merge; the operand is
 		// dropped so the newer write wins, and the bytes the writer already
 		// copied become dead space the walk-gated recompactor reclaims.
-		if !hadBase || op.ValueType != pb.ValueType_SEGMENT || op.RawFilePath == "" {
+		if !hadBase || op.ValueType != pb.ValueType_SEGMENT || op.RawFilePath == "" || op.Expiry == tombstoneExpiry || op.Expiry < 0 {
 			continue
 		}
 		rawMatch := base.ValueType == pb.ValueType_RAW_FILE && base.RawFilePath == op.RawFilePath
@@ -400,9 +416,11 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// with Expiry = 1 (Unix epoch + 1s, always in the past). The read
 		// path's existing expiry check (storage.Storage.Get) short-circuits
 		// and returns "not found" without error, and the background
-		// cleaner sweeps the sentinel row on its next pass. This cannot
-		// collide with a legitimate user-set TTL, which is always computed
-		// as time.Now().Add(ttl*time.Second).Unix() — billions, never 1.
+		// cleaner sweeps the sentinel row on its next pass. Live writes
+		// compute positive TTLs in Unix seconds clamped strictly above
+		// tombstoneExpiry, and mergeMetadataCAS rejects META_OP_CAS_PUT and
+		// migration operands with Expiry == tombstoneExpiry so a live row
+		// cannot collide with this sentinel.
 		//
 		// The sentinel bytes are precomputed (see expiredSentinel above) so
 		// there is no proto.Marshal call here whose failure could quietly

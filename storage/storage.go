@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -1159,6 +1160,29 @@ func joinPrefix(prefix []byte, reader io.Reader) io.Reader {
 	return &prefixed
 }
 
+// expiryFromTTL computes the Unix-second expiry timestamp for a positive TTL
+// relative to now without multiplying by time.Second in 64-bit nanoseconds
+// (which overflows for ttl > math.MaxInt64/1e9 and can wrap a positive TTL to
+// merge.TombstoneExpiry (1) or <= 0). Values that would exceed math.MaxInt64
+// saturate at math.MaxInt64, and any positive TTL stays strictly above
+// merge.TombstoneExpiry so a live write can never collide with the tombstone
+// sentinel. Returns 0 when ttl <= 0 (no expiry).
+func expiryFromTTL(now time.Time, ttl int) int64 {
+	if ttl <= 0 {
+		return 0
+	}
+	nowUnix := now.Unix()
+	ttl64 := int64(ttl)
+	if nowUnix > math.MaxInt64-ttl64 {
+		return math.MaxInt64
+	}
+	expiry := nowUnix + ttl64
+	if expiry <= merge.TombstoneExpiry {
+		return merge.TombstoneExpiry + 1
+	}
+	return expiry
+}
+
 // Put streams the body into spillWriter, stores metadata, and handles TTL
 func (s *Storage) Put(key string, body io.Reader, ttl int) error {
 	storageType := "unknown"
@@ -1196,9 +1220,8 @@ func (s *Storage) Put(key string, body io.Reader, ttl int) error {
 	}
 
 	// Determine expiry timestamp if TTL is specified
-	var expiry int64
-	if ttl > 0 {
-		expiry = time.Now().Add(time.Duration(ttl) * time.Second).Unix()
+	expiry := expiryFromTTL(time.Now(), ttl)
+	if expiry > 0 {
 		zlog.Debug().Str("key", key).Int("ttl", ttl).Int64("expiry", expiry).Msg("storage.Put: setting TTL")
 	}
 
