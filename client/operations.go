@@ -308,8 +308,11 @@ func (o *Operations) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("no healthy connections available")
 	}
 
-	_, err = client.Delete(ctx, &pb.DeleteRequest{Key: key})
-	return err
+	resp, err := client.Delete(ctx, &pb.DeleteRequest{Key: key})
+	if err != nil || resp.Success {
+		return err
+	}
+	return fmt.Errorf("delete failed: %s", resp.Error)
 }
 
 // List lists keys with optional prefix

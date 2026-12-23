@@ -246,6 +246,38 @@ func TestDelete_BasicOperations(t *testing.T) {
 	})
 }
 
+func TestDelete_ServerFailure(t *testing.T) {
+	server, err := newTestServerWithAddr()
+	require.NoError(t, err)
+	defer server.Stop()
+
+	addrs := []string{server.address}
+	server.cacheService.SetClusterTopology(setupSimpleTopology(addrs))
+	client, err := NewClusterClient(&ClientConfig{Addrs: addrs, RefreshInterval: time.Hour})
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		key     string
+		message string
+	}{
+		{"busy", status.Error(codes.Unavailable, "service temporarily unavailable").Error()},
+		{"", status.Error(codes.InvalidArgument, "missing key").Error()},
+		{"unknown", ""},
+	} {
+		server.cacheService.dataMu.Lock()
+		server.cacheService.deleteResponse = &pb.DeleteResponse{Success: false, Error: tc.message}
+		server.cacheService.dataMu.Unlock()
+
+		before := server.cacheService.deleteCallCount.Load()
+		err := client.Delete(ctx, tc.key)
+		assert.ErrorContains(t, err, tc.message, "Delete(%q)", tc.key)
+		assert.Equal(t, int32(1), server.cacheService.deleteCallCount.Load()-before)
+	}
+}
+
 // TestList_BasicOperations tests basic List functionality
 func TestList_BasicOperations(t *testing.T) {
 	server, err := newTestServerWithAddr()
