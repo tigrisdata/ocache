@@ -45,6 +45,7 @@ type mockCacheServiceServer struct {
 	putResponse    *pb.PutResponse
 	putError       error
 	getError       error
+	deleteResponse *pb.DeleteResponse
 	deleteError    error
 	listError      error
 	streamErrors   map[string]error // key -> error for streaming
@@ -246,6 +247,9 @@ func (m *mockCacheServiceServer) Delete(ctx context.Context, req *pb.DeleteReque
 	// Check ownership - in tests, we accept all keys since routing happens in client
 	m.dataMu.Lock()
 	defer m.dataMu.Unlock()
+	if m.deleteResponse != nil {
+		return m.deleteResponse, nil
+	}
 
 	if _, exists := m.data[req.Key]; !exists {
 		return nil, status.Error(codes.NotFound, "key not found")
