@@ -71,6 +71,19 @@ func TestPut_BasicOperations(t *testing.T) {
 		assert.Empty(t, server.cacheService.data[key])
 	})
 
+	t.Run("stream empty value", func(t *testing.T) {
+		key := "stream-empty"
+		err := client.PutStream(ctx, key, bytes.NewReader(nil), 60)
+		require.NoError(t, err)
+
+		server.cacheService.dataMu.RLock()
+		defer server.cacheService.dataMu.RUnlock()
+		value, ok := server.cacheService.data[key]
+		require.True(t, ok, "empty value not stored under %q", key)
+		assert.Empty(t, value)
+		assert.Equal(t, int64(60), server.cacheService.ttls[key])
+	})
+
 	t.Run("put overwrites existing", func(t *testing.T) {
 		key := "test-overwrite"
 		value1 := []byte("first value")
