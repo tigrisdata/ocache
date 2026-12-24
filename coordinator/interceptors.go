@@ -105,10 +105,15 @@ func AttachForwardingMetadata(ctx context.Context, rm RequestMetadata) context.C
 	)
 }
 
-// CheckHopCount validates that the hop count hasn't exceeded MaxHops.
-// Returns an error if the limit is exceeded, nil otherwise.
+// CheckHopCount validates that the hop count is within [0, MaxHops].
+// Returns codes.InvalidArgument if negative, codes.ResourceExhausted if
+// MaxHops is exceeded, and nil otherwise.
 // This is the single source of truth for hop count validation.
 func CheckHopCount(hopCount int) error {
+	if hopCount < 0 {
+		return status.Errorf(codes.InvalidArgument,
+			"invalid hop count (%d, must be non-negative)", hopCount)
+	}
 	if hopCount > MaxHops {
 		return status.Errorf(codes.ResourceExhausted,
 			"max hop count exceeded (%d hops, max %d)", hopCount, MaxHops)
@@ -192,7 +197,7 @@ func StreamServerRecoveryInterceptor() grpc.StreamServerInterceptor {
 }
 
 // UnaryServerEpochInterceptor creates a gRPC unary interceptor that:
-// 1. Checks hop count and rejects if exceeded
+// 1. Checks hop count and rejects if invalid or exceeded
 // 2. Adds epoch to response metadata
 func UnaryServerEpochInterceptor(epochGetter EpochGetter) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
@@ -217,7 +222,7 @@ func UnaryServerEpochInterceptor(epochGetter EpochGetter) grpc.UnaryServerInterc
 }
 
 // StreamServerEpochInterceptor creates a gRPC stream interceptor that:
-// 1. Checks hop count and rejects if exceeded
+// 1. Checks hop count and rejects if invalid or exceeded
 // 2. Adds epoch to response metadata on first message
 func StreamServerEpochInterceptor(epochGetter EpochGetter) grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {

@@ -5,12 +5,21 @@ package coordinator
 
 import (
 	"context"
+	"fmt"
+	"math"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	pb "github.com/tigrisdata/ocache/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -107,9 +116,10 @@ func TestAttachForwardingMetadata(t *testing.T) {
 
 func TestCheckHopCount(t *testing.T) {
 	tests := []struct {
-		name      string
-		hopCount  int
-		expectErr bool
+		name       string
+		hopCount   int
+		expectErr  bool
+		expectCode codes.Code
 	}{
 		{
 			name:      "max hops (3) is allowed",
@@ -117,9 +127,22 @@ func TestCheckHopCount(t *testing.T) {
 			expectErr: false,
 		},
 		{
-			name:      "more than max hops is exceeded",
-			hopCount:  5,
-			expectErr: true,
+			name:       "more than max hops is exceeded",
+			hopCount:   5,
+			expectErr:  true,
+			expectCode: codes.ResourceExhausted,
+		},
+		{
+			name:       "negative hop count (-1) is rejected",
+			hopCount:   -1,
+			expectErr:  true,
+			expectCode: codes.InvalidArgument,
+		},
+		{
+			name:       "min int hop count is rejected",
+			hopCount:   math.MinInt,
+			expectErr:  true,
+			expectCode: codes.InvalidArgument,
 		},
 	}
 
@@ -131,7 +154,7 @@ func TestCheckHopCount(t *testing.T) {
 				require.Error(t, err)
 				st, ok := status.FromError(err)
 				require.True(t, ok)
-				assert.Equal(t, codes.ResourceExhausted, st.Code())
+				assert.Equal(t, tt.expectCode, st.Code())
 			} else {
 				assert.NoError(t, err)
 			}
@@ -146,6 +169,7 @@ func TestIncrementHopCount(t *testing.T) {
 		initialOrigin   string
 		localNodeID     string
 		expectErr       bool
+		expectCode      codes.Code
 		expectedHop     int
 		expectedOrigin  string
 		expectedForward bool
@@ -176,6 +200,15 @@ func TestIncrementHopCount(t *testing.T) {
 			initialOrigin: "node1",
 			localNodeID:   "node4",
 			expectErr:     true,
+			expectCode:    codes.ResourceExhausted,
+		},
+		{
+			name:          "negative hop count is rejected",
+			initialHop:    -1,
+			initialOrigin: "node1",
+			localNodeID:   "node1",
+			expectErr:     true,
+			expectCode:    codes.InvalidArgument,
 		},
 	}
 
@@ -183,7 +216,7 @@ func TestIncrementHopCount(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Set up incoming context with initial metadata
 			md := metadata.Pairs(
-				MetadataKeyHop, intToString(tt.initialHop),
+				MetadataKeyHop, strconv.Itoa(tt.initialHop),
 				MetadataKeyOrigin, tt.initialOrigin,
 			)
 			ctx := metadata.NewIncomingContext(context.Background(), md)
@@ -193,6 +226,9 @@ func TestIncrementHopCount(t *testing.T) {
 
 			if tt.expectErr {
 				require.Error(t, err)
+				st, ok := status.FromError(err)
+				require.True(t, ok)
+				assert.Equal(t, tt.expectCode, st.Code())
 				return
 			}
 
@@ -202,7 +238,7 @@ func TestIncrementHopCount(t *testing.T) {
 			outMD, ok := metadata.FromOutgoingContext(newCtx)
 			require.True(t, ok)
 
-			assert.Equal(t, intToString(tt.expectedHop), outMD.Get(MetadataKeyHop)[0])
+			assert.Equal(t, strconv.Itoa(tt.expectedHop), outMD.Get(MetadataKeyHop)[0])
 			assert.Equal(t, tt.expectedOrigin, outMD.Get(MetadataKeyOrigin)[0])
 			assert.Equal(t, "true", outMD.Get(MetadataKeyForwarded)[0])
 		})
@@ -217,19 +253,39 @@ func TestUnaryServerEpochInterceptor(t *testing.T) {
 	interceptor := UnaryServerEpochInterceptor(epochGetter)
 	require.NotNil(t, interceptor)
 
-	// Test with hop count above the limit (should reject)
-	md := metadata.Pairs(MetadataKeyHop, "4")
-	ctx := metadata.NewIncomingContext(context.Background(), md)
+	tests := []struct {
+		name       string
+		hopCount   string
+		expectCode codes.Code
+	}{
+		{
+			name:       "hop count above limit is rejected",
+			hopCount:   "4",
+			expectCode: codes.ResourceExhausted,
+		},
+		{
+			name:       "negative hop count is rejected",
+			hopCount:   "-1",
+			expectCode: codes.InvalidArgument,
+		},
+	}
 
-	_, err := interceptor(ctx, nil, nil, func(ctx context.Context, req interface{}) (interface{}, error) {
-		t.Fatal("handler should not be called when hop limit exceeded")
-		return nil, nil
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			md := metadata.Pairs(MetadataKeyHop, tt.hopCount)
+			ctx := metadata.NewIncomingContext(context.Background(), md)
 
-	require.Error(t, err)
-	st, ok := status.FromError(err)
-	require.True(t, ok)
-	assert.Equal(t, codes.ResourceExhausted, st.Code())
+			_, err := interceptor(ctx, nil, nil, func(ctx context.Context, req interface{}) (interface{}, error) {
+				t.Fatal("handler should not be called when hop count is rejected")
+				return nil, nil
+			})
+
+			require.Error(t, err)
+			st, ok := status.FromError(err)
+			require.True(t, ok)
+			assert.Equal(t, tt.expectCode, st.Code())
+		})
+	}
 }
 
 func TestUnaryServerRecoveryInterceptor_RecoversPanic(t *testing.T) {
@@ -283,10 +339,6 @@ func TestStreamServerRecoveryInterceptor_RecoversPanic(t *testing.T) {
 	st, ok := status.FromError(err)
 	require.True(t, ok)
 	assert.Equal(t, codes.Internal, st.Code())
-}
-
-func intToString(i int) string {
-	return string(rune('0' + i))
 }
 
 // mockServerStream implements grpc.ServerStream for testing
@@ -385,6 +437,12 @@ func TestStreamServerEpochInterceptor(t *testing.T) {
 			expectErr:  true,
 			expectCode: codes.ResourceExhausted,
 		},
+		{
+			name:       "negative hop count rejects stream",
+			hopCount:   -1,
+			expectErr:  true,
+			expectCode: codes.InvalidArgument,
+		},
 	}
 
 	for _, tt := range tests {
@@ -396,7 +454,7 @@ func TestStreamServerEpochInterceptor(t *testing.T) {
 			require.NotNil(t, interceptor)
 
 			// Set up context with hop count
-			md := metadata.Pairs(MetadataKeyHop, intToString(tt.hopCount))
+			md := metadata.Pairs(MetadataKeyHop, strconv.Itoa(tt.hopCount))
 			ctx := metadata.NewIncomingContext(context.Background(), md)
 
 			mockStream := &mockServerStream{ctx: ctx}
@@ -683,6 +741,175 @@ func TestEpochClientStream_CheckEpochMismatch(t *testing.T) {
 			wrapped.checkEpochMismatch()
 
 			assert.Equal(t, tt.expectCallback, callbackCalled, "callback should be called correctly")
+		})
+	}
+}
+
+type forwardingLoopServer struct {
+	pb.UnimplementedCacheServiceServer
+	nodeID    string
+	peer      pb.CacheServiceClient
+	hops      *atomic.Int64
+	safetyCap int64
+}
+
+func (s *forwardingLoopServer) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteResponse, error) {
+	if s.hops.Add(1) > s.safetyCap {
+		return nil, status.Errorf(codes.Aborted, "test safety cap (%d hops) exceeded", s.safetyCap)
+	}
+	fwdCtx, err := IncrementHopCount(ctx, s.nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return s.peer.Delete(fwdCtx, req)
+}
+
+func (s *forwardingLoopServer) Get(req *pb.GetRequest, stream pb.CacheService_GetServer) error {
+	if s.hops.Add(1) > s.safetyCap {
+		return status.Errorf(codes.Aborted, "test safety cap (%d hops) exceeded", s.safetyCap)
+	}
+	fwdCtx, err := IncrementHopCount(stream.Context(), s.nodeID)
+	if err != nil {
+		return err
+	}
+	remote, err := s.peer.Get(fwdCtx, req)
+	if err != nil {
+		return err
+	}
+	_, err = remote.Recv()
+	return err
+}
+
+func startForwardingLoopPair(t *testing.T, safetyCap int64) (pb.CacheServiceClient, *atomic.Int64) {
+	t.Helper()
+
+	lisA, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	lisB, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	epoch := func() uint64 { return 1 }
+	newServer := func() *grpc.Server {
+		return grpc.NewServer(
+			grpc.ChainUnaryInterceptor(
+				UnaryServerRecoveryInterceptor(),
+				UnaryServerEpochInterceptor(epoch),
+			),
+			grpc.ChainStreamInterceptor(
+				StreamServerRecoveryInterceptor(),
+				StreamServerEpochInterceptor(epoch),
+			),
+		)
+	}
+
+	srvA := newServer()
+	srvB := newServer()
+
+	dial := func(addr string) *grpc.ClientConn {
+		conn, dialErr := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, dialErr)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+
+	connAtoB := dial(lisB.Addr().String())
+	connBtoA := dial(lisA.Addr().String())
+	clientToA := dial(lisA.Addr().String())
+
+	var hops atomic.Int64
+	pb.RegisterCacheServiceServer(srvA, &forwardingLoopServer{
+		nodeID:    "node-a",
+		peer:      pb.NewCacheServiceClient(connAtoB),
+		hops:      &hops,
+		safetyCap: safetyCap,
+	})
+	pb.RegisterCacheServiceServer(srvB, &forwardingLoopServer{
+		nodeID:    "node-b",
+		peer:      pb.NewCacheServiceClient(connBtoA),
+		hops:      &hops,
+		safetyCap: safetyCap,
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = srvA.Serve(lisA)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = srvB.Serve(lisB)
+	}()
+	t.Cleanup(func() {
+		srvA.Stop()
+		srvB.Stop()
+		wg.Wait()
+	})
+
+	return pb.NewCacheServiceClient(clientToA), &hops
+}
+
+func TestNegativeHopCountCannotBypassMaxHops(t *testing.T) {
+	const maxAllowedHops = int64(MaxHops + 1)
+	const safetyCap = 64
+
+	client, hops := startForwardingLoopPair(t, safetyCap)
+
+	t.Run("control_normal_unary", func(t *testing.T) {
+		hops.Store(0)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, err := client.Delete(ctx, &pb.DeleteRequest{Key: "k"})
+		require.Error(t, err)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.Equal(t, maxAllowedHops, hops.Load())
+	})
+
+	t.Run("control_normal_stream", func(t *testing.T) {
+		hops.Store(0)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		stream, err := client.Get(ctx, &pb.GetRequest{Key: "k"})
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		require.Error(t, err)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.Equal(t, maxAllowedHops, hops.Load())
+	})
+
+	for _, negHop := range []int{-1, -50, -1000000, math.MinInt} {
+		hopStr := strconv.Itoa(negHop)
+
+		t.Run(fmt.Sprintf("unary_negative_xhop_%s", hopStr), func(t *testing.T) {
+			hops.Store(0)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ctx = metadata.AppendToOutgoingContext(ctx, MetadataKeyHop, hopStr)
+
+			_, err := client.Delete(ctx, &pb.DeleteRequest{Key: "k"})
+			require.Error(t, err)
+			require.Equal(t, int64(0), hops.Load(),
+				"negative x-hop=%s bypassed hop check: loop ran %d hops", hopStr, hops.Load())
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+		})
+
+		t.Run(fmt.Sprintf("stream_negative_xhop_%s", hopStr), func(t *testing.T) {
+			hops.Store(0)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ctx = metadata.AppendToOutgoingContext(ctx, MetadataKeyHop, hopStr)
+
+			stream, err := client.Get(ctx, &pb.GetRequest{Key: "k"})
+			if err == nil {
+				_, err = stream.Recv()
+			}
+			require.Error(t, err)
+			require.Equal(t, int64(0), hops.Load(),
+				"negative x-hop=%s bypassed hop check on streaming RPC: loop ran %d hops", hopStr, hops.Load())
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
 		})
 	}
 }
