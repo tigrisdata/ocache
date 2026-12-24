@@ -1625,3 +1625,61 @@ func TestCompactFiles_PublishesBeforeFinalizingSegment(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// TestCompactFiles_NegativeExpiryRowMigratesBeforeSourceDelete guards the
+// upgrade path for pre-existing live RAW_FILE rows written with a negative
+// expiry (from the pre-fix time.Duration TTL overflow): compaction deletes the
+// source raw file after committing the merge, so mergeMetadataCAS must apply
+// the raw->segment migration (normalizing negative Expiry to 0) rather than
+// dropping it and stranding a live row on a deleted file.
+func TestCompactFiles_NegativeExpiryRowMigratesBeforeSourceDelete(t *testing.T) {
+	tmpDir, meta, fm, sm, cleanup := setupTestEnvironment(t)
+	defer cleanup()
+
+	dq := deletion.NewQueue(meta, defaultDeletionQueueConfig())
+	c := NewCompactorWithConfig(&CompactorConfig{
+		MetaDB:         meta,
+		FileManager:    fm,
+		SegmentManager: sm,
+		DeletionQueue:  dq,
+	})
+
+	userKey := "preupgrade-neg-expiry"
+	payload := bytes.Repeat([]byte("n"), 4*1024)
+	rawPath := filepath.Join(tmpDir, "files", userKey+".dat")
+	require.NoError(t, os.WriteFile(rawPath, payload, 0o644))
+
+	wo := grocksdb.NewDefaultWriteOptions()
+	defer wo.Destroy()
+	idxKey, idxVal := PrepareEntryForCompaction(userKey, rawPath)
+	require.NoError(t, meta.Handle().Put(wo, idxKey, idxVal))
+
+	row, err := proto.Marshal(&pb.ValueMessage{
+		ValueType:   pb.ValueType_RAW_FILE,
+		RawFilePath: rawPath,
+		ValueLength: int64(len(payload)),
+		Expiry:      -500,
+		Version:     42,
+	})
+	require.NoError(t, err)
+	require.NoError(t, meta.Handle().Put(wo, keys.MakeMetadataKey(userKey), row))
+
+	processed, copied := c.CompactFiles(context.Background(), 0)
+	require.Equal(t, 1, processed)
+	require.Equal(t, int64(len(payload)), copied)
+
+	got, err := utils.GetMetadata(meta, string(keys.MakeMetadataKey(userKey)))
+	require.NoError(t, err)
+	require.Equal(t, pb.ValueType_SEGMENT, got.ValueType, "migration must not be dropped when compactor deletes source raw file")
+	assert.Empty(t, got.RawFilePath)
+	assert.NotEmpty(t, got.SegmentPath)
+	assert.Zero(t, got.Expiry, "negative pre-upgrade expiry must normalize to no-expiry")
+	assert.Equal(t, uint64(42), got.Version)
+
+	reader, err := sm.ReadEntry(userKey, got.SegmentPath, got.SegmentOffset, got.ValueLength)
+	require.NoError(t, err)
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, payload, data)
+}

@@ -450,82 +450,214 @@ func TestMergeCAS_PutCannotForgeTombstoneExpiry(t *testing.T) {
 		Version:            forgedStamp + 2,
 	})
 
-	t.Run("absent_key_drops_invalid_expiry_put", func(t *testing.T) {
-		for _, operand := range [][]byte{rawOp, inlineOp, negativeOp} {
-			out, ok := op.FullMerge(casMetaKey, nil, [][]byte{operand})
-			require.True(t, ok)
-			got := mustUnmarshal(t, out)
-			assert.True(t, IsTombstone(got), "dropped no-base operand must emit a ref-less tombstone")
-			assert.Zero(t, got.Version, "dropped operand must not forge a fence stamp")
-			assert.Empty(t, got.RawFilePath)
-			assert.Empty(t, got.Data)
-			assert.Zero(t, got.ValueLength)
+	t.Run("absent_key_normalizes_invalid_expiry_put", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			operand    []byte
+			wantExpiry int64
+		}{
+			{"raw_tombstone_expiry", rawOp, TombstoneExpiry + 1},
+			{"inline_tombstone_expiry", inlineOp, TombstoneExpiry + 1},
+			{"negative_expiry", negativeOp, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out, ok := op.FullMerge(casMetaKey, nil, [][]byte{tc.operand})
+				require.True(t, ok)
+				got := mustUnmarshal(t, out)
+				assert.Equal(t, tc.wantExpiry, got.Expiry)
+				assert.NotEqual(t, TombstoneExpiry, got.Expiry, "META_OP_CAS_PUT must never persist TombstoneExpiry")
+				assert.GreaterOrEqual(t, got.Expiry, int64(0), "META_OP_CAS_PUT must never persist negative expiry")
+				assert.False(t, IsTombstone(got), "META_OP_CAS_PUT must never forge a tombstone")
+			})
 		}
 	})
 
-	t.Run("live_base_preserved", func(t *testing.T) {
+	t.Run("live_base_preupgrade_operand_preserved_and_normalized", func(t *testing.T) {
 		live := mustMarshal(t, &pb.ValueMessage{
 			ValueType:   pb.ValueType_INLINE,
 			Data:        []byte("live"),
 			ValueLength: 4,
 			Version:     100,
 		})
-		overLive := mustMarshal(t, &pb.ValueMessage{
+		for _, tc := range []struct {
+			name       string
+			expiry     int64
+			wantExpiry int64
+		}{
+			{"tombstone_expiry_becomes_expired_non_fence", TombstoneExpiry, TombstoneExpiry + 1},
+			{"negative_expiry_becomes_no_expiry", -10, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				overLive := mustMarshal(t, &pb.ValueMessage{
+					OpType:             pb.MetaOp_META_OP_CAS_PUT,
+					CasExpectedVersion: 100,
+					ValueType:          pb.ValueType_RAW_FILE,
+					RawFilePath:        "/cache/files/overwrite",
+					ValueLength:        64 << 20,
+					Expiry:             tc.expiry,
+					Version:            forgedStamp,
+				})
+				out, ok := op.FullMerge(casMetaKey, live, [][]byte{overLive})
+				require.True(t, ok)
+				got := mustUnmarshal(t, out)
+				assert.Equal(t, forgedStamp, got.Version, "matched pre-upgrade CAS_PUT must not roll back to reclaimed base")
+				assert.Equal(t, "/cache/files/overwrite", got.RawFilePath)
+				assert.Equal(t, tc.wantExpiry, got.Expiry)
+				assert.False(t, IsTombstone(got))
+			})
+		}
+
+		// A mismatching expected version still preserves the live base.
+		mismatch := mustMarshal(t, &pb.ValueMessage{
 			OpType:             pb.MetaOp_META_OP_CAS_PUT,
-			CasExpectedVersion: 100,
+			CasExpectedVersion: 99,
 			ValueType:          pb.ValueType_RAW_FILE,
-			RawFilePath:        "/cache/files/overwrite",
+			RawFilePath:        "/cache/files/mismatch",
 			ValueLength:        64 << 20,
 			Expiry:             TombstoneExpiry,
 			Version:            forgedStamp,
 		})
-		out, ok := op.FullMerge(casMetaKey, live, [][]byte{overLive})
+		out, ok := op.FullMerge(casMetaKey, live, [][]byte{mismatch})
 		require.True(t, ok)
 		got := mustUnmarshal(t, out)
 		assert.Equal(t, uint64(100), got.Version)
 		assert.Equal(t, []byte("live"), got.Data)
 		assert.Empty(t, got.RawFilePath)
-		assert.Zero(t, got.Expiry)
 	})
 
-	t.Run("stamped_fence_preserved", func(t *testing.T) {
+	t.Run("stamped_fence_rejects_stale_and_normalizes_admitted", func(t *testing.T) {
 		fence := mustMarshal(t, &pb.ValueMessage{Expiry: TombstoneExpiry, Version: 100})
-		out, ok := op.FullMerge(casMetaKey, fence, [][]byte{rawOp, inlineOp, negativeOp})
+		stale := mustMarshal(t, &pb.ValueMessage{
+			OpType:             pb.MetaOp_META_OP_CAS_PUT,
+			CasExpectedVersion: 50,
+			ValueType:          pb.ValueType_RAW_FILE,
+			RawFilePath:        "/cache/files/stale",
+			ValueLength:        64 << 20,
+			Expiry:             TombstoneExpiry,
+			Version:            forgedStamp,
+		})
+		out, ok := op.FullMerge(casMetaKey, fence, [][]byte{stale})
 		require.True(t, ok)
 		got := mustUnmarshal(t, out)
 		assert.True(t, IsTombstone(got))
 		assert.Equal(t, uint64(100), got.Version)
+
+		// An admitted operand still cannot forge a TombstoneExpiry fence.
+		out, ok = op.FullMerge(casMetaKey, fence, [][]byte{rawOp})
+		require.True(t, ok)
+		got = mustUnmarshal(t, out)
+		assert.Equal(t, TombstoneExpiry+1, got.Expiry)
+		assert.False(t, IsTombstone(got))
 	})
 
 	t.Run("prefix_fold_associative", func(t *testing.T) {
-		validPut := casPutOperand(t, 0, 500, "valid")
-		all, ok := op.FullMerge(casMetaKey, nil, [][]byte{rawOp, validPut})
-		require.True(t, ok)
-		prefix, ok := op.FullMerge(casMetaKey, nil, [][]byte{rawOp})
-		require.True(t, ok)
-		folded, ok := op.FullMerge(casMetaKey, prefix, [][]byte{validPut})
-		require.True(t, ok)
-		assert.Equal(t, all, folded)
-		assert.Equal(t, uint64(500), mustUnmarshal(t, folded).Version)
-		assert.Equal(t, []byte("valid"), mustUnmarshal(t, folded).Data)
+		for _, first := range [][]byte{rawOp, negativeOp} {
+			firstVer := mustUnmarshal(t, first).Version
+			for _, next := range [][]byte{
+				casPutOperand(t, firstVer, 500, "matched"),
+				casPutOperand(t, 0, 501, "mismatched"),
+			} {
+				all, ok := op.FullMerge(casMetaKey, nil, [][]byte{first, next})
+				require.True(t, ok)
+				prefix, ok := op.FullMerge(casMetaKey, nil, [][]byte{first})
+				require.True(t, ok)
+				folded, ok := op.FullMerge(casMetaKey, prefix, [][]byte{next})
+				require.True(t, ok)
+				assert.Equal(t, all, folded)
+			}
+		}
 	})
 
-	t.Run("segment_migration_drops_invalid_expiry", func(t *testing.T) {
-		base := mustMarshal(t, &pb.ValueMessage{
-			ValueType:   pb.ValueType_RAW_FILE,
-			RawFilePath: "old.dat",
-			ValueLength: 1024,
-			Version:     100,
-		})
-		for _, badExpiry := range []int64{TombstoneExpiry, -1} {
-			mig := segmentOperand("old.dat", "new.seg", 64, 1024)
-			mig.Expiry = badExpiry
-			out, ok := op.FullMerge(casMetaKey, base, [][]byte{mustMarshal(t, mig)})
-			require.True(t, ok)
-			got := mustUnmarshal(t, out)
-			assert.Equal(t, pb.ValueType_RAW_FILE, got.ValueType)
-			assert.Equal(t, "old.dat", got.RawFilePath)
-			assert.Zero(t, got.Expiry)
+	t.Run("segment_migration_preserves_and_normalizes_base_expiry", func(t *testing.T) {
+		// Pre-existing RAW_FILE and SEGMENT rows with negative or TombstoneExpiry
+		// must still migrate (never dropped while compactor/recompactor deletes
+		// the source file), normalizing base.Expiry in the migrated row.
+		for _, tc := range []struct {
+			name       string
+			base       *pb.ValueMessage
+			fromPath   string
+			opExpiry   int64
+			wantExpiry int64
+		}{
+			{
+				name: "raw_negative_expiry_migrates_to_no_expiry",
+				base: &pb.ValueMessage{
+					ValueType:   pb.ValueType_RAW_FILE,
+					RawFilePath: "old.dat",
+					ValueLength: 1024,
+					Expiry:      -500,
+					Version:     100,
+				},
+				fromPath:   "old.dat",
+				opExpiry:   -500,
+				wantExpiry: 0,
+			},
+			{
+				name: "segment_negative_expiry_migrates_to_no_expiry",
+				base: &pb.ValueMessage{
+					ValueType:     pb.ValueType_SEGMENT,
+					SegmentPath:   "old.seg",
+					SegmentOffset: 16,
+					ValueLength:   1024,
+					Expiry:        -500,
+					Version:       100,
+				},
+				fromPath:   "old.seg",
+				opExpiry:   -500,
+				wantExpiry: 0,
+			},
+			{
+				name: "raw_tombstone_expiry_migrates_to_expired_non_fence",
+				base: &pb.ValueMessage{
+					ValueType:   pb.ValueType_RAW_FILE,
+					RawFilePath: "old.dat",
+					ValueLength: 1024,
+					Expiry:      TombstoneExpiry,
+					Version:     100,
+				},
+				fromPath:   "old.dat",
+				opExpiry:   TombstoneExpiry,
+				wantExpiry: TombstoneExpiry + 1,
+			},
+			{
+				name: "live_raw_ignores_corrupt_operand_tombstone_expiry",
+				base: &pb.ValueMessage{
+					ValueType:   pb.ValueType_RAW_FILE,
+					RawFilePath: "old.dat",
+					ValueLength: 1024,
+					Expiry:      1_766_529_000,
+					Version:     100,
+				},
+				fromPath:   "old.dat",
+				opExpiry:   TombstoneExpiry,
+				wantExpiry: 1_766_529_000,
+			},
+			{
+				name: "live_raw_ignores_corrupt_operand_negative_expiry",
+				base: &pb.ValueMessage{
+					ValueType:   pb.ValueType_RAW_FILE,
+					RawFilePath: "old.dat",
+					ValueLength: 1024,
+					Expiry:      0,
+					Version:     100,
+				},
+				fromPath:   "old.dat",
+				opExpiry:   -1,
+				wantExpiry: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mig := segmentOperand(tc.fromPath, "new.seg", 64, 1024)
+				mig.Expiry = tc.opExpiry
+				out, ok := op.FullMerge(casMetaKey, mustMarshal(t, tc.base), [][]byte{mustMarshal(t, mig)})
+				require.True(t, ok)
+				got := mustUnmarshal(t, out)
+				assert.Equal(t, pb.ValueType_SEGMENT, got.ValueType)
+				assert.Equal(t, "new.seg", got.SegmentPath)
+				assert.Empty(t, got.RawFilePath)
+				assert.Equal(t, uint64(100), got.Version)
+				assert.Equal(t, tc.wantExpiry, got.Expiry)
+			})
 		}
 	})
 

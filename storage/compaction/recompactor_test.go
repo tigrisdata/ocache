@@ -502,3 +502,48 @@ func TestSegmentRecompaction_IncompletePassKeepsOldSegment(t *testing.T) {
 	require.Zero(t, recompactor.deletionQueue.GetQueueDepth(),
 		"an incomplete pass must not queue the old segment for deletion")
 }
+
+// TestSegmentRecompaction_NegativeExpiryRowMigratesBeforeOldSegmentDelete
+// guards segment->segment recompaction of pre-upgrade rows with negative
+// Expiry: recompaction removes and queues the old segment for deletion once
+// copies commit, so mergeMetadataCAS must apply the migration (normalizing
+// negative Expiry to 0) rather than leaving metadata pointing at the deleted
+// segment.
+func TestSegmentRecompaction_NegativeExpiryRowMigratesBeforeOldSegmentDelete(t *testing.T) {
+	recompactor, sm, meta, _, cleanup := setupTestRecompactor(t)
+	defer cleanup()
+
+	payload := []byte("preupgrade-segment-negative-expiry-payload")
+	seg, err := createTestSegmentWithEntries(t, sm, meta, map[string][]byte{
+		"neg-seg-key": payload,
+	})
+	require.NoError(t, err)
+
+	// Rewrite metadata to simulate a pre-upgrade row with negative Expiry.
+	metaKey := keys.MakeMetadataKey("neg-seg-key")
+	vm, err := utils.GetMetadata(meta, string(metaKey))
+	require.NoError(t, err)
+	vm.Expiry = -500
+	vm.Version = 42
+	raw, err := proto.Marshal(vm)
+	require.NoError(t, err)
+	wo := grocksdb.NewDefaultWriteOptions()
+	defer wo.Destroy()
+	require.NoError(t, meta.Handle().Put(wo, metaKey, raw))
+
+	require.NoError(t, recompactor.recompactSegment(context.Background(), seg))
+
+	got, err := utils.GetMetadata(meta, string(metaKey))
+	require.NoError(t, err)
+	require.Equal(t, pb.ValueType_SEGMENT, got.ValueType)
+	require.NotEqual(t, seg.Path(), got.SegmentPath, "metadata must advance off the removed old segment")
+	assert.Zero(t, got.Expiry, "negative pre-upgrade expiry must normalize to no-expiry")
+	assert.Equal(t, uint64(42), got.Version)
+
+	reader, err := sm.ReadEntry("neg-seg-key", got.SegmentPath, got.SegmentOffset, got.ValueLength)
+	require.NoError(t, err)
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, payload, data)
+}

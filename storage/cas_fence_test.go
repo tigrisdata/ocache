@@ -642,4 +642,87 @@ func TestCAS_CraftedTTL_CannotBypassEvictionOrCleanup(t *testing.T) {
 		assert.True(t, merge.IsTombstone(fenceRow))
 		assert.NotZero(t, fenceRow.Version)
 	})
+
+	t.Run("uncompacted_preupgrade_cas_put_operands_normalize_without_rollback", func(t *testing.T) {
+		s, err := NewStorageWithConfig(&StorageConfig{
+			DiskPath:            t.TempDir(),
+			InlineThreshold:     1024,
+			CompactThreshold:    4 * 1024,
+			SegmentSize:         16 * 1024 * 1024,
+			MaxDiskUsage:        64 * 1024,
+			CleanupInterval:     time.Hour,
+			DisableRecompaction: true,
+		})
+		require.NoError(t, err)
+		defer s.Close()
+
+		wo := grocksdb.NewDefaultWriteOptions()
+		defer wo.Destroy()
+
+		// 1. Negative-expiry uncompacted CAS_PUT over a previous row must stay
+		// live (Expiry == 0) instead of rolling back to the overwritten base.
+		prevBytes, err := proto.Marshal(&pb.ValueMessage{
+			ValueType:   pb.ValueType_INLINE,
+			Data:        []byte("reclaimed-old"),
+			ValueLength: 13,
+			Version:     100,
+		})
+		require.NoError(t, err)
+		negStamp, err := s.nextVersion()
+		require.NoError(t, err)
+		negOp, err := proto.Marshal(&pb.ValueMessage{
+			OpType:             pb.MetaOp_META_OP_CAS_PUT,
+			CasExpectedVersion: 100,
+			ValueType:          pb.ValueType_INLINE,
+			Data:               []byte("acked-neg-expiry"),
+			ValueLength:        16,
+			Expiry:             -500,
+			Version:            negStamp,
+		})
+		require.NoError(t, err)
+		negMetaKey := keys.MakeMetadataKey("preupgrade-neg-cas")
+		require.NoError(t, s.meta.Handle().Put(wo, negMetaKey, prevBytes))
+		require.NoError(t, s.meta.Handle().Merge(wo, negMetaKey, negOp))
+
+		row, found, err := s.readRowForCAS(negMetaKey)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, negStamp, row.Version)
+		assert.Equal(t, []byte("acked-neg-expiry"), row.Data)
+		assert.Zero(t, row.Expiry)
+
+		// 2. TombstoneExpiry uncompacted CAS_PUT normalizes to Expiry=2 (expired,
+		// non-fence) so it never resurrects prev and is reclaimed immediately.
+		tombStamp, err := s.nextVersion()
+		require.NoError(t, err)
+		rawPath, _, rawLen, err := s.fileManager.Write("preupgrade-tomb-cas", bytes.NewReader(bytes.Repeat([]byte("t"), 4*1024)))
+		require.NoError(t, err)
+		tombOp, err := proto.Marshal(&pb.ValueMessage{
+			OpType:             pb.MetaOp_META_OP_CAS_PUT,
+			CasExpectedVersion: 100,
+			ValueType:          pb.ValueType_RAW_FILE,
+			RawFilePath:        rawPath,
+			ValueLength:        rawLen,
+			Expiry:             merge.TombstoneExpiry,
+			Version:            tombStamp,
+		})
+		require.NoError(t, err)
+		tombMetaKey := keys.MakeMetadataKey("preupgrade-tomb-cas")
+		require.NoError(t, s.meta.Handle().Put(wo, tombMetaKey, prevBytes))
+		require.NoError(t, s.meta.Handle().Merge(wo, tombMetaKey, tombOp))
+		s.cleaner.totalSize.Store(rawLen)
+
+		row, found, err = s.readRowForCAS(tombMetaKey)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, tombStamp, row.Version)
+		assert.Equal(t, merge.TombstoneExpiry+1, row.Expiry)
+		assert.False(t, merge.IsTombstone(row))
+
+		s.cleaner.cleanupExpiredKeys()
+		_, found, err = s.readRowForCAS(tombMetaKey)
+		require.NoError(t, err)
+		assert.False(t, found, "normalized TombstoneExpiry CAS_PUT must be reclaimed immediately")
+		assert.Zero(t, s.TotalSize())
+	})
 }

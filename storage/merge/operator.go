@@ -54,13 +54,32 @@ const VersionLegacy uint64 = 1
 // past) that marks a row as a tombstone rather than a live value — emitted by
 // every merge tombstone path (purge-CAS, CAS_DELETE, and the no-base fallback).
 // Live writes compute positive TTLs in Unix seconds clamped strictly above
-// tombstoneExpiry, and mergeMetadataCAS drops non-tombstone operands carrying
-// tombstoneExpiry or negative expiry so live rows can never collide with it.
+// tombstoneExpiry, and mergeMetadataCAS normalizes out-of-range expiries on
+// non-tombstone operands and migrated rows so live rows never collide with it.
 const tombstoneExpiry int64 = 1
 
 // TombstoneExpiry is the exported tombstone sentinel for the storage layer's
 // read paths and the cleaner, which must recognise tombstone rows.
 const TombstoneExpiry = tombstoneExpiry
+
+// normalizeLiveExpiry maps out-of-range Expiry values on non-tombstone
+// operands and migrated rows to safe equivalents without dropping an
+// already-acknowledged pre-upgrade write or a storage migration:
+//   - negative expiries (pre-upgrade overflow) -> 0 (identical no-expiry
+//     semantics across reads, listing, eviction, and cleanup)
+//   - tombstoneExpiry (1) -> tombstoneExpiry + 1 (2: already expired, never
+//     a ref-less tombstone or CAS-delete fence)
+//
+// Valid values (0 or > tombstoneExpiry) are returned unchanged.
+func normalizeLiveExpiry(expiry int64) int64 {
+	if expiry < 0 {
+		return 0
+	}
+	if expiry == tombstoneExpiry {
+		return tombstoneExpiry + 1
+	}
+	return expiry
+}
 
 // IsTombstone reports whether a stored row is a ref-less, zero-payload
 // tombstone: the sentinel expiry with no backing location or inline bytes.
@@ -237,13 +256,6 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// convention as the path-preconditioned CAS below.
 		switch op.OpType {
 		case pb.MetaOp_META_OP_CAS_PUT:
-			// Expiry == tombstoneExpiry is reserved exclusively for ref-less
-			// tombstones, and negative expiries would bypass Expiry > 0 checks.
-			// Drop any malformed CAS_PUT operand carrying either so a write can
-			// never forge a tombstone fence carrying live payload or file refs.
-			if op.Expiry == tombstoneExpiry || op.Expiry < 0 {
-				continue
-			}
 			// Three bases, three rules (issue #267):
 			//   - no row: nothing to order against, any expected applies (an
 			//     absent read's fresh token, put-if-absent's 0, or a token
@@ -264,10 +276,16 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 				// operand-only fields so stored values never carry them
 				// (the RawFilePath-clearing pattern). Field copy, not struct
 				// assignment (embedded proto lock).
+				//
+				// Normalize Expiry so a CAS_PUT can never persist
+				// tombstoneExpiry (forging a CAS-delete fence) or a negative
+				// expiry, while still applying uncompacted pre-upgrade
+				// operands that the old binary already acknowledged (avoiding
+				// rollback to an already-reclaimed previous row).
 				base = pb.ValueMessage{
 					ValueType:     op.ValueType,
 					Data:          op.Data,
-					Expiry:        op.Expiry,
+					Expiry:        normalizeLiveExpiry(op.Expiry),
 					RawFilePath:   op.RawFilePath,
 					SegmentPath:   op.SegmentPath,
 					SegmentOffset: op.SegmentOffset,
@@ -364,7 +382,7 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// entry between the writer's read and this merge; the operand is
 		// dropped so the newer write wins, and the bytes the writer already
 		// copied become dead space the walk-gated recompactor reclaims.
-		if !hadBase || op.ValueType != pb.ValueType_SEGMENT || op.RawFilePath == "" || op.Expiry == tombstoneExpiry || op.Expiry < 0 {
+		if !hadBase || op.ValueType != pb.ValueType_SEGMENT || op.RawFilePath == "" {
 			continue
 		}
 		rawMatch := base.ValueType == pb.ValueType_RAW_FILE && base.RawFilePath == op.RawFilePath
@@ -378,20 +396,25 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// well-formed (RawFilePath always empty). Build fresh via field
 		// copy; direct struct assignment would copy the embedded proto
 		// lock.
+		//
+		// Both Expiry and Version are carried over from the BASE, not the
+		// operand: storage migration (raw -> segment, segment -> segment) is
+		// not a user write and must never change a row's TTL or CAS token
+		// (issue #254). The precondition match proves the base is the same row
+		// the migrator read, so its metadata is authoritative. Normalizing
+		// base.Expiry avoids dropping migrations for pre-upgrade rows with
+		// negative or sentinel expiries (which would let the compactor or
+		// recompactor delete a still-referenced source file) while ensuring
+		// migrated rows never retain negative or TombstoneExpiry values.
 		base = pb.ValueMessage{
 			ValueType:     op.ValueType,
 			Data:          op.Data,
-			Expiry:        op.Expiry,
+			Expiry:        normalizeLiveExpiry(base.Expiry),
 			SegmentPath:   op.SegmentPath,
 			SegmentOffset: op.SegmentOffset,
 			ValueLength:   op.ValueLength,
 			Checksum:      op.Checksum,
-			// Version carried over from the BASE, not the operand: storage
-			// migration (raw -> segment, segment -> segment) is not a user
-			// write and must never change a row's CAS token (issue #254).
-			// The precondition match proves the base is the same row the
-			// migrator read, so its version is authoritative.
-			Version: base.Version,
+			Version:       base.Version,
 			// RawFilePath intentionally omitted (CAS precondition, not a
 			// live file reference).
 		}
@@ -418,8 +441,8 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// and returns "not found" without error, and the background
 		// cleaner sweeps the sentinel row on its next pass. Live writes
 		// compute positive TTLs in Unix seconds clamped strictly above
-		// tombstoneExpiry, and mergeMetadataCAS rejects META_OP_CAS_PUT and
-		// migration operands with Expiry == tombstoneExpiry so a live row
+		// tombstoneExpiry, and mergeMetadataCAS normalizes out-of-range
+		// expiries on META_OP_CAS_PUT and migration rows so a live row
 		// cannot collide with this sentinel.
 		//
 		// The sentinel bytes are precomputed (see expiredSentinel above) so
