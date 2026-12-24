@@ -5,6 +5,7 @@ package storage
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -476,4 +477,252 @@ func TestCAS_DeleteIfVersion_DropsOnlyTheDeadValuesEvictionEntry(t *testing.T) {
 	require.NotNil(t, fresh, "a recreated key must be indexed for eviction")
 	assert.NotEqual(t, dead, fresh, "the recreate's entry is its own generation")
 	assert.True(t, exists(fresh))
+}
+
+func TestExpiryFromTTL(t *testing.T) {
+	now := time.Unix(1_766_529_000, 123_456_789)
+	nowUnix := now.Unix()
+
+	assert.Zero(t, expiryFromTTL(now, 0))
+	assert.Zero(t, expiryFromTTL(now, -1))
+	assert.Zero(t, expiryFromTTL(now, math.MinInt))
+
+	assert.Equal(t, nowUnix+1, expiryFromTTL(now, 1))
+	assert.Equal(t, nowUnix+3600, expiryFromTTL(now, 3600))
+
+	// Crafted TTLs that previously overflowed time.Duration(ttl)*time.Second to
+	// TombstoneExpiry (1), 0, or negative values must stay strictly in the future.
+	for _, ttl := range []int{
+		int((int64(1) << 55) + 1 - nowUnix),
+		int((int64(1) << 55) - nowUnix),
+		int((int64(1) << 55) - 100 - nowUnix),
+		int(math.MaxInt64/int64(time.Second)) + 1,
+		math.MaxInt,
+	} {
+		got := expiryFromTTL(now, ttl)
+		assert.Greater(t, got, nowUnix, "ttl=%d must produce a future expiry", ttl)
+		assert.NotEqual(t, merge.TombstoneExpiry, got, "ttl=%d must never collide with TombstoneExpiry", ttl)
+	}
+	assert.Equal(t, int64(math.MaxInt64), expiryFromTTL(now, math.MaxInt))
+
+	// Even with a clock at or before the Unix epoch, positive TTLs never return
+	// 0 or merge.TombstoneExpiry.
+	for _, epochNow := range []time.Time{time.Unix(0, 0), time.Unix(-100, 0)} {
+		got := expiryFromTTL(epochNow, 1)
+		assert.Greater(t, got, merge.TombstoneExpiry)
+	}
+}
+
+// TestCAS_CraftedTTL_CannotBypassEvictionOrCleanup verifies end-to-end that
+// crafted large positive TTLs (which previously overflowed time.Duration into
+// merge.TombstoneExpiry) produce normal future expiries that disk eviction
+// reclaims, and that pre-existing forged TombstoneExpiry rows carrying live
+// payloads are not protected as CAS fences by cleanupExpiredKeys.
+func TestCAS_CraftedTTL_CannotBypassEvictionOrCleanup(t *testing.T) {
+	for _, policy := range []string{EvictionPolicyFIFO, EvictionPolicyLRU} {
+		t.Run("eviction_"+policy, func(t *testing.T) {
+			const maxDisk = 64 * 1024
+			s, err := NewStorageWithConfig(&StorageConfig{
+				DiskPath:            t.TempDir(),
+				InlineThreshold:     1024,
+				CompactThreshold:    4 * 1024,
+				SegmentSize:         16 * 1024 * 1024,
+				MaxDiskUsage:        maxDisk,
+				ShedDiskRatio:       1.0,
+				EvictionPolicy:      policy,
+				CleanupInterval:     time.Hour,
+				DisableRecompaction: true,
+			})
+			require.NoError(t, err)
+			defer s.Close()
+
+			for time.Now().Nanosecond() > 800_000_000 {
+				time.Sleep(50 * time.Millisecond)
+			}
+			now := time.Now().Unix()
+			craftedTTL := int((int64(1) << 55) + 1 - now)
+
+			// Oversized RAW_FILE conditional write with crafted TTL.
+			payload := bytes.Repeat([]byte("a"), 128*1024)
+			v, err := s.PutIfVersion("crafted-cas-raw", bytes.NewReader(payload), craftedTTL, 0)
+			require.NoError(t, err)
+			require.NotZero(t, v)
+
+			row, found, err := s.readRowForCAS(keys.MakeMetadataKey("crafted-cas-raw"))
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.NotEqual(t, merge.TombstoneExpiry, row.Expiry)
+			assert.Greater(t, row.Expiry, now)
+
+			// Key is live and readable, and plain Put with crafted TTL is also live.
+			_, ver, found, err := s.GetWithVersion("crafted-cas-raw")
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.Equal(t, v, ver)
+
+			require.NoError(t, s.Put("crafted-plain-inline", bytes.NewReader([]byte("inline")), craftedTTL))
+			plainRow, found, err := s.readRowForCAS(keys.MakeMetadataKey("crafted-plain-inline"))
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.NotEqual(t, merge.TombstoneExpiry, plainRow.Expiry)
+			assert.Greater(t, plainRow.Expiry, now)
+
+			require.True(t, s.OverShedRatio(), "128 KiB payload exceeds 64 KiB cap")
+
+			// Disk eviction must reclaim the crafted-TTL write and clear shedding.
+			for i := 0; i < 4 && s.TotalSize() > maxDisk; i++ {
+				s.cleaner.enforceDiskLimit()
+			}
+			assert.LessOrEqual(t, s.TotalSize(), int64(maxDisk), "crafted TTL must not bypass disk eviction")
+			assert.False(t, s.OverShedRatio(), "eviction must bring storage back below shed ratio")
+		})
+	}
+
+	t.Run("cleaner_reclaims_preexisting_forged_tombstone_rows", func(t *testing.T) {
+		s, err := NewStorageWithConfig(&StorageConfig{
+			DiskPath:            t.TempDir(),
+			InlineThreshold:     1024,
+			CompactThreshold:    4 * 1024,
+			SegmentSize:         16 * 1024 * 1024,
+			MaxDiskUsage:        64 * 1024,
+			CleanupInterval:     time.Hour,
+			DisableRecompaction: true,
+		})
+		require.NoError(t, err)
+		defer s.Close()
+
+		// Create a genuine CAS delete fence that must stay protected.
+		require.NoError(t, s.DeleteIfVersion("real-fence", 0))
+
+		// Seed RocksDB with pre-existing forged rows (Expiry == TombstoneExpiry
+		// + fresh Version + live payload/file reference).
+		rawPath, _, rawLen, err := s.fileManager.Write("forged-raw", bytes.NewReader(bytes.Repeat([]byte("r"), 8*1024)))
+		require.NoError(t, err)
+		freshStamp, err := s.nextVersion()
+		require.NoError(t, err)
+
+		forgedRaw, err := proto.Marshal(&pb.ValueMessage{
+			ValueType:   pb.ValueType_RAW_FILE,
+			RawFilePath: rawPath,
+			ValueLength: rawLen,
+			Expiry:      merge.TombstoneExpiry,
+			Version:     freshStamp,
+		})
+		require.NoError(t, err)
+		forgedInline, err := proto.Marshal(&pb.ValueMessage{
+			ValueType:   pb.ValueType_INLINE,
+			Data:        []byte("forged-inline"),
+			ValueLength: 13,
+			Expiry:      merge.TombstoneExpiry,
+			Version:     freshStamp + 1,
+		})
+		require.NoError(t, err)
+
+		wo := grocksdb.NewDefaultWriteOptions()
+		defer wo.Destroy()
+		require.NoError(t, s.meta.Handle().Put(wo, keys.MakeMetadataKey("forged-raw"), forgedRaw))
+		require.NoError(t, s.meta.Handle().Put(wo, keys.MakeMetadataKey("forged-inline"), forgedInline))
+		s.cleaner.totalSize.Store(rawLen + 13)
+
+		s.cleaner.cleanupExpiredKeys()
+
+		_, found, err := s.readRowForCAS(keys.MakeMetadataKey("forged-raw"))
+		require.NoError(t, err)
+		assert.False(t, found, "forged RAW_FILE row with TombstoneExpiry must be reclaimed immediately")
+
+		_, found, err = s.readRowForCAS(keys.MakeMetadataKey("forged-inline"))
+		require.NoError(t, err)
+		assert.False(t, found, "forged INLINE row with TombstoneExpiry must be reclaimed immediately")
+
+		assert.Zero(t, s.TotalSize(), "reclaimed forged rows must release tracked disk size")
+
+		fenceRow, found, err := s.readRowForCAS(keys.MakeMetadataKey("real-fence"))
+		require.NoError(t, err)
+		require.True(t, found, "genuine ref-less CAS fence must remain protected during FenceRetention")
+		assert.True(t, merge.IsTombstone(fenceRow))
+		assert.NotZero(t, fenceRow.Version)
+	})
+
+	t.Run("uncompacted_preupgrade_cas_put_operands_normalize_without_rollback", func(t *testing.T) {
+		s, err := NewStorageWithConfig(&StorageConfig{
+			DiskPath:            t.TempDir(),
+			InlineThreshold:     1024,
+			CompactThreshold:    4 * 1024,
+			SegmentSize:         16 * 1024 * 1024,
+			MaxDiskUsage:        64 * 1024,
+			CleanupInterval:     time.Hour,
+			DisableRecompaction: true,
+		})
+		require.NoError(t, err)
+		defer s.Close()
+
+		wo := grocksdb.NewDefaultWriteOptions()
+		defer wo.Destroy()
+
+		// 1. Negative-expiry uncompacted CAS_PUT over a previous row must stay
+		// live (Expiry == 0) instead of rolling back to the overwritten base.
+		prevBytes, err := proto.Marshal(&pb.ValueMessage{
+			ValueType:   pb.ValueType_INLINE,
+			Data:        []byte("reclaimed-old"),
+			ValueLength: 13,
+			Version:     100,
+		})
+		require.NoError(t, err)
+		negStamp, err := s.nextVersion()
+		require.NoError(t, err)
+		negOp, err := proto.Marshal(&pb.ValueMessage{
+			OpType:             pb.MetaOp_META_OP_CAS_PUT,
+			CasExpectedVersion: 100,
+			ValueType:          pb.ValueType_INLINE,
+			Data:               []byte("acked-neg-expiry"),
+			ValueLength:        16,
+			Expiry:             -500,
+			Version:            negStamp,
+		})
+		require.NoError(t, err)
+		negMetaKey := keys.MakeMetadataKey("preupgrade-neg-cas")
+		require.NoError(t, s.meta.Handle().Put(wo, negMetaKey, prevBytes))
+		require.NoError(t, s.meta.Handle().Merge(wo, negMetaKey, negOp))
+
+		row, found, err := s.readRowForCAS(negMetaKey)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, negStamp, row.Version)
+		assert.Equal(t, []byte("acked-neg-expiry"), row.Data)
+		assert.Zero(t, row.Expiry)
+
+		// 2. TombstoneExpiry uncompacted CAS_PUT normalizes to Expiry=2 (expired,
+		// non-fence) so it never resurrects prev and is reclaimed immediately.
+		tombStamp, err := s.nextVersion()
+		require.NoError(t, err)
+		rawPath, _, rawLen, err := s.fileManager.Write("preupgrade-tomb-cas", bytes.NewReader(bytes.Repeat([]byte("t"), 4*1024)))
+		require.NoError(t, err)
+		tombOp, err := proto.Marshal(&pb.ValueMessage{
+			OpType:             pb.MetaOp_META_OP_CAS_PUT,
+			CasExpectedVersion: 100,
+			ValueType:          pb.ValueType_RAW_FILE,
+			RawFilePath:        rawPath,
+			ValueLength:        rawLen,
+			Expiry:             merge.TombstoneExpiry,
+			Version:            tombStamp,
+		})
+		require.NoError(t, err)
+		tombMetaKey := keys.MakeMetadataKey("preupgrade-tomb-cas")
+		require.NoError(t, s.meta.Handle().Put(wo, tombMetaKey, prevBytes))
+		require.NoError(t, s.meta.Handle().Merge(wo, tombMetaKey, tombOp))
+		s.cleaner.totalSize.Store(rawLen)
+
+		row, found, err = s.readRowForCAS(tombMetaKey)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, tombStamp, row.Version)
+		assert.Equal(t, merge.TombstoneExpiry+1, row.Expiry)
+		assert.False(t, merge.IsTombstone(row))
+
+		s.cleaner.cleanupExpiredKeys()
+		_, found, err = s.readRowForCAS(tombMetaKey)
+		require.NoError(t, err)
+		assert.False(t, found, "normalized TombstoneExpiry CAS_PUT must be reclaimed immediately")
+		assert.Zero(t, s.TotalSize())
+	})
 }

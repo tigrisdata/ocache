@@ -6,6 +6,7 @@ package cacheclient
 import (
 	"context"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -149,6 +150,19 @@ func (m *MemoryCache) GetWithVersion(ctx context.Context, key string) ([]byte, u
 	return out, m.effectiveVersionLocked(key), true, nil
 }
 
+// expiresAtFromTTL computes the expiration deadline for a positive TTL without
+// overflowing time.Duration (which wraps for ttlSeconds > math.MaxInt64/1e9).
+func expiresAtFromTTL(now time.Time, ttlSeconds int64) time.Time {
+	if ttlSeconds <= 0 {
+		return time.Time{}
+	}
+	const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+	if ttlSeconds > maxDurationSeconds {
+		return now.Add(time.Duration(math.MaxInt64))
+	}
+	return now.Add(time.Duration(ttlSeconds) * time.Second)
+}
+
 // PutIfVersion writes only if key admits expected: a live key needs an exact
 // match; an absent key admits 0 (put-if-absent) or an observation token, which
 // a CAS delete stamped after the observation rejects (issue #267). Returns the
@@ -166,9 +180,9 @@ func (m *MemoryCache) PutIfVersion(ctx context.Context, key string, data []byte,
 	delete(m.fences, key)
 	dataCopy := make([]byte, len(data))
 	copy(dataCopy, data)
-	entry := cacheEntry{value: dataCopy}
-	if ttlSeconds > 0 {
-		entry.expiresAt = time.Now().Add(time.Duration(ttlSeconds) * time.Second)
+	entry := cacheEntry{
+		value:     dataCopy,
+		expiresAt: expiresAtFromTTL(time.Now(), ttlSeconds),
 	}
 	m.versionCounter++
 	m.data[key] = entry
@@ -220,9 +234,9 @@ func (m *MemoryCache) Put(ctx context.Context, key string, data []byte, ttlSecon
 	dataCopy := make([]byte, len(data))
 	copy(dataCopy, data)
 
-	entry := cacheEntry{value: dataCopy}
-	if ttlSeconds > 0 {
-		entry.expiresAt = time.Now().Add(time.Duration(ttlSeconds) * time.Second)
+	entry := cacheEntry{
+		value:     dataCopy,
+		expiresAt: expiresAtFromTTL(time.Now(), ttlSeconds),
 	}
 
 	m.data[key] = entry

@@ -489,8 +489,9 @@ func (c *Cleaner) cleanupExpiredKeys() {
 			// restart, which would otherwise hold a fence past the horizon.
 			version, fenced := uint64(0), false
 			if expiry == merge.TombstoneExpiry {
-				version, _ = valueMessageVersion(value)
-				fenced = version != 0 && c.fenceAgeReference().Sub(time.Unix(0, int64(version))) < c.fenceRetention
+				var isTombstone bool
+				version, isTombstone, _ = valueMessageTombstoneVersion(value)
+				fenced = isTombstone && version != 0 && c.fenceAgeReference().Sub(time.Unix(0, int64(version))) < c.fenceRetention
 			}
 			if !fenced {
 				// Remember the row; it is re-read and deleted in flush, not here.

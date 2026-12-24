@@ -6,6 +6,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/tigrisdata/ocache/storage/merge"
 	pb "github.com/tigrisdata/ocache/storage/proto"
 )
 
@@ -173,6 +174,98 @@ func valueMessageValueLength(buf []byte) (length int64, ok bool) {
 func valueMessageVersion(buf []byte) (version uint64, ok bool) {
 	v, ok := valueMessageVarintField(buf, valueVersionField)
 	return uint64(v), ok
+}
+
+// valueMessageTombstoneVersion inspects an encoded ValueMessage in one
+// zero-allocation pass and returns its version and whether it has the exact
+// ref-less, zero-payload tombstone shape (Expiry == merge.TombstoneExpiry,
+// ValueType == INLINE, empty Data/RawFilePath/SegmentPath, ValueLength == 0).
+// Used by the TTL sweep so a corrupt or pre-existing row carrying live payload
+// bytes or file references with TombstoneExpiry is never retained as a CAS fence.
+func valueMessageTombstoneVersion(buf []byte) (version uint64, isTombstone bool, ok bool) {
+	var (
+		valueType   pb.ValueType
+		expiry      int64
+		valueLength int64
+		hasData     bool
+		hasRawPath  bool
+		hasSegPath  bool
+	)
+	for len(buf) > 0 {
+		num, typ, n := protowire.ConsumeTag(buf)
+		if n < 0 || !num.IsValid() {
+			return 0, false, false
+		}
+		buf = buf[n:]
+
+		switch {
+		case num == valueTypeField && typ == protowire.VarintType:
+			v, vn := protowire.ConsumeVarint(buf)
+			if vn < 0 {
+				return 0, false, false
+			}
+			valueType = pb.ValueType(v)
+			buf = buf[vn:]
+			continue
+		case num == valueDataField && typ == protowire.BytesType:
+			v, vn := protowire.ConsumeBytes(buf)
+			if vn < 0 {
+				return 0, false, false
+			}
+			hasData = len(v) > 0
+			buf = buf[vn:]
+			continue
+		case num == valueExpiryField && typ == protowire.VarintType:
+			v, vn := protowire.ConsumeVarint(buf)
+			if vn < 0 {
+				return 0, false, false
+			}
+			expiry = int64(v)
+			buf = buf[vn:]
+			continue
+		case (num == valueRawPathField || num == valueSegPathField) && typ == protowire.BytesType:
+			v, vn := protowire.ConsumeBytes(buf)
+			if vn < 0 || !utf8.Valid(v) {
+				return 0, false, false
+			}
+			if num == valueRawPathField {
+				hasRawPath = len(v) > 0
+			} else {
+				hasSegPath = len(v) > 0
+			}
+			buf = buf[vn:]
+			continue
+		case num == valueLengthField && typ == protowire.VarintType:
+			v, vn := protowire.ConsumeVarint(buf)
+			if vn < 0 {
+				return 0, false, false
+			}
+			valueLength = int64(v)
+			buf = buf[vn:]
+			continue
+		case num == valueVersionField && typ == protowire.VarintType:
+			v, vn := protowire.ConsumeVarint(buf)
+			if vn < 0 {
+				return 0, false, false
+			}
+			version = v
+			buf = buf[vn:]
+			continue
+		}
+
+		n = protowire.ConsumeFieldValue(num, typ, buf)
+		if n < 0 {
+			return 0, false, false
+		}
+		buf = buf[n:]
+	}
+	isTombstone = expiry == merge.TombstoneExpiry &&
+		valueType == pb.ValueType_INLINE &&
+		!hasData &&
+		!hasRawPath &&
+		!hasSegPath &&
+		valueLength == 0
+	return version, isTombstone, true
 }
 
 // valueMessageExpiry extracts ValueMessage.expiry (field 3) off the wire without

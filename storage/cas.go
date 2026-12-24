@@ -372,10 +372,7 @@ func (s *Storage) PutIfVersion(key string, body io.Reader, ttl int, expected uin
 	if ttl <= 0 {
 		ttl = s.defaultTTL
 	}
-	var expiry int64
-	if ttl > 0 {
-		expiry = time.Now().Add(time.Duration(ttl) * time.Second).Unix()
-	}
+	expiry := expiryFromTTL(time.Now(), ttl)
 
 	newStamp, err := s.nextVersion()
 	if err != nil {

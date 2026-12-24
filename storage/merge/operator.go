@@ -53,19 +53,47 @@ const VersionLegacy uint64 = 1
 // tombstoneExpiry is the sentinel expiry value (Unix epoch + 1s, always in the
 // past) that marks a row as a tombstone rather than a live value — emitted by
 // every merge tombstone path (purge-CAS, CAS_DELETE, and the no-base fallback).
-// It can never collide with a real TTL, which is time.Now().Add(...).Unix().
+// Live writes compute positive TTLs in Unix seconds clamped strictly above
+// tombstoneExpiry, and mergeMetadataCAS normalizes out-of-range expiries on
+// non-tombstone operands and migrated rows so live rows never collide with it.
 const tombstoneExpiry int64 = 1
 
 // TombstoneExpiry is the exported tombstone sentinel for the storage layer's
 // read paths and the cleaner, which must recognise tombstone rows.
 const TombstoneExpiry = tombstoneExpiry
 
-// IsTombstone reports whether a stored row is a ref-less tombstone: the
-// sentinel expiry with no backing location. Every tombstone producer (CAS
-// delete, the read path's purge, the no-base fallback) emits exactly this
-// shape, and its backing bytes were reclaimed by that producer.
+// normalizeLiveExpiry maps out-of-range Expiry values on non-tombstone
+// operands and migrated rows to safe equivalents without dropping an
+// already-acknowledged pre-upgrade write or a storage migration:
+//   - negative expiries (pre-upgrade overflow) -> 0 (identical no-expiry
+//     semantics across reads, listing, eviction, and cleanup)
+//   - tombstoneExpiry (1) -> tombstoneExpiry + 1 (2: already expired, never
+//     a ref-less tombstone or CAS-delete fence)
+//
+// Valid values (0 or > tombstoneExpiry) are returned unchanged.
+func normalizeLiveExpiry(expiry int64) int64 {
+	if expiry < 0 {
+		return 0
+	}
+	if expiry == tombstoneExpiry {
+		return tombstoneExpiry + 1
+	}
+	return expiry
+}
+
+// IsTombstone reports whether a stored row is a ref-less, zero-payload
+// tombstone: the sentinel expiry with no backing location or inline bytes.
+// Every tombstone producer (CAS delete, the read path's purge, the no-base
+// fallback) emits exactly this shape, and its backing bytes were reclaimed by
+// that producer.
 func IsTombstone(vm *pb.ValueMessage) bool {
-	return vm != nil && vm.Expiry == tombstoneExpiry && vm.RawFilePath == "" && vm.SegmentPath == ""
+	return vm != nil &&
+		vm.Expiry == tombstoneExpiry &&
+		vm.ValueType == pb.ValueType_INLINE &&
+		vm.RawFilePath == "" &&
+		vm.SegmentPath == "" &&
+		vm.ValueLength == 0 &&
+		len(vm.Data) == 0
 }
 
 // EffectiveRowVersion maps a stored row to the version the API reports for
@@ -248,10 +276,16 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 				// operand-only fields so stored values never carry them
 				// (the RawFilePath-clearing pattern). Field copy, not struct
 				// assignment (embedded proto lock).
+				//
+				// Normalize Expiry so a CAS_PUT can never persist
+				// tombstoneExpiry (forging a CAS-delete fence) or a negative
+				// expiry, while still applying uncompacted pre-upgrade
+				// operands that the old binary already acknowledged (avoiding
+				// rollback to an already-reclaimed previous row).
 				base = pb.ValueMessage{
 					ValueType:     op.ValueType,
 					Data:          op.Data,
-					Expiry:        op.Expiry,
+					Expiry:        normalizeLiveExpiry(op.Expiry),
 					RawFilePath:   op.RawFilePath,
 					SegmentPath:   op.SegmentPath,
 					SegmentOffset: op.SegmentOffset,
@@ -362,20 +396,25 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// well-formed (RawFilePath always empty). Build fresh via field
 		// copy; direct struct assignment would copy the embedded proto
 		// lock.
+		//
+		// Both Expiry and Version are carried over from the BASE, not the
+		// operand: storage migration (raw -> segment, segment -> segment) is
+		// not a user write and must never change a row's TTL or CAS token
+		// (issue #254). The precondition match proves the base is the same row
+		// the migrator read, so its metadata is authoritative. Normalizing
+		// base.Expiry avoids dropping migrations for pre-upgrade rows with
+		// negative or sentinel expiries (which would let the compactor or
+		// recompactor delete a still-referenced source file) while ensuring
+		// migrated rows never retain negative or TombstoneExpiry values.
 		base = pb.ValueMessage{
 			ValueType:     op.ValueType,
 			Data:          op.Data,
-			Expiry:        op.Expiry,
+			Expiry:        normalizeLiveExpiry(base.Expiry),
 			SegmentPath:   op.SegmentPath,
 			SegmentOffset: op.SegmentOffset,
 			ValueLength:   op.ValueLength,
 			Checksum:      op.Checksum,
-			// Version carried over from the BASE, not the operand: storage
-			// migration (raw -> segment, segment -> segment) is not a user
-			// write and must never change a row's CAS token (issue #254).
-			// The precondition match proves the base is the same row the
-			// migrator read, so its version is authoritative.
-			Version: base.Version,
+			Version:       base.Version,
 			// RawFilePath intentionally omitted (CAS precondition, not a
 			// live file reference).
 		}
@@ -400,9 +439,11 @@ func (m *MultiplexOperator) mergeMetadataCAS(key, existingValue []byte, operands
 		// with Expiry = 1 (Unix epoch + 1s, always in the past). The read
 		// path's existing expiry check (storage.Storage.Get) short-circuits
 		// and returns "not found" without error, and the background
-		// cleaner sweeps the sentinel row on its next pass. This cannot
-		// collide with a legitimate user-set TTL, which is always computed
-		// as time.Now().Add(ttl*time.Second).Unix() — billions, never 1.
+		// cleaner sweeps the sentinel row on its next pass. Live writes
+		// compute positive TTLs in Unix seconds clamped strictly above
+		// tombstoneExpiry, and mergeMetadataCAS normalizes out-of-range
+		// expiries on META_OP_CAS_PUT and migration rows so a live row
+		// cannot collide with this sentinel.
 		//
 		// The sentinel bytes are precomputed (see expiredSentinel above) so
 		// there is no proto.Marshal call here whose failure could quietly
