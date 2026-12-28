@@ -330,7 +330,9 @@ func (c *ClusterClient) getStreamDataWithRetry(ctx context.Context, key string, 
 		req.End = end
 	}
 
-	stream, err := client.Get(ctx, req)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.Get(streamCtx, req)
 	if err != nil {
 		return err
 	}

@@ -85,7 +85,9 @@ func (o *Operations) PutStream(ctx context.Context, key string, r io.Reader, ttl
 		return fmt.Errorf("no healthy connections available")
 	}
 
-	stream, err := client.Put(ctx)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.Put(streamCtx)
 	if err != nil {
 		return err
 	}
@@ -183,7 +185,9 @@ func (o *Operations) GetStream(ctx context.Context, key string, w io.Writer) err
 		return fmt.Errorf("no healthy connections available")
 	}
 
-	stream, err := client.Get(ctx, &pb.GetRequest{Key: key})
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.Get(streamCtx, &pb.GetRequest{Key: key})
 	if err != nil {
 		return err
 	}
@@ -270,7 +274,9 @@ func (o *Operations) GetRangeStream(ctx context.Context, key string, start, end 
 		End:   end,
 	}
 
-	stream, err := client.Get(ctx, req)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.Get(streamCtx, req)
 	if err != nil {
 		return err
 	}
