@@ -129,7 +129,9 @@ func (o *Operations) PutStreamIfVersion(ctx context.Context, key string, r io.Re
 	if client == nil {
 		return 0, fmt.Errorf("no healthy connections available")
 	}
-	stream, err := client.PutStreamIfVersion(ctx)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.PutStreamIfVersion(streamCtx)
 	if err != nil {
 		return 0, err
 	}
@@ -188,7 +190,9 @@ func (o *Operations) GetStreamWithVersion(ctx context.Context, key string, w io.
 	if client == nil {
 		return 0, false, fmt.Errorf("no healthy connections available")
 	}
-	stream, err := client.GetStreamWithVersion(ctx, &pb.GetRequest{Key: key})
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.GetStreamWithVersion(streamCtx, &pb.GetRequest{Key: key})
 	if err != nil {
 		return 0, false, err
 	}
